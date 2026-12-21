@@ -1,0 +1,64 @@
+--- xegfx-hp-tune.sh.orig	2026-12-16 18:31:25
++++ xegfx-hp-tune.sh	2026-12-16 18:31:25
+@@ -24,6 +24,11 @@
+ # Profile: /var/db/xegfx/power-profile (balanced|performance|saver), switch with: sudo hp-power-profile <name>
+ # Status (world-readable): /var/run/hp-power-switch.state   Log: /var/db/xegfx/hp-tune.log
+ LOG=/var/db/xegfx/hp-tune.log
++# core-monitor-perf 2026-12-16: while CoreMonitor's helper owns the CPU/GPU knobs (this flag exists), this script does NOT
++# write epp_override, the GT floor/boost or pmset lowpowermode; it keeps the boot part, sleep policy and the state file.
++# The helper removes the flag and sends SIGHUP when the user hands control back ("CoreMonitor controls CPU/GPU" off).
++CM_OWNER="/Library/Application Support/CoreMonitor/owns-cpu-gpu"
++cm_owned(){ [ -f "$CM_OWNER" ]; }
+ PROFILE_FILE=/var/db/xegfx/power-profile
+ STATE=/var/run/hp-power-switch.state
+ PIDFILE=/var/run/hp-power-switch.pid
+@@ -53,6 +58,7 @@
+ 
+ # Race-free GT floor write (see header). Leaves boost_us=0; caller restores it.
+ set_floor() {
++  cm_owned && return 0
+   local want=$1 i=0
+   sset debug.xegfxaccel_iop_xe_boost_us 0
+   while [ "$(sget debug.xegfxaccel_iop_xe_boost_floor)" != "0" ] && [ $i -lt 40 ]; do
+@@ -71,6 +77,8 @@
+ }
+ 
+ load_profile() {
++  if cm_owned; then PROFILE=coremonitor; B_GT=0 B_BU=0 B_HOLD=0 B_BM=0 B_LPM=- B_LB=- B_EPP=-1 A_EPP=-1 A_GT=0 A_BU=0 A_HOLD=0 A_BM=0
++    log "CoreMonitor helper owns CPU/GPU knobs: EPP, GT floor/boost and Low Power Mode left alone"; return; fi
+   PROFILE=$(head -1 "$PROFILE_FILE" 2>/dev/null | tr -cd 'a-z')
+   case "$PROFILE" in balanced|performance|saver) ;; *) PROFILE=balanced;; esac
+   set -- $(profile_batt "$PROFILE"); B_GT=$1 B_BU=$2 B_HOLD=$3 B_BM=$4 B_LPM=$5 B_LB=$6 B_EPP=$7
+@@ -92,6 +100,7 @@
+ }
+ epp_live() { hphwp_ok && sget debug.hphwp.epp_override || echo "n/a"; }
+ apply_epp() {  # $1 = target (-1 or 0..255)
++  cm_owned && return 0
+   hphwp_ok || return 0
+   local cur; cur=$(sget debug.hphwp.epp_override)
+   if [ "$cur" != "$1" ]; then sset debug.hphwp.epp_override "$1"; log "epp_override $cur -> $(sget debug.hphwp.epp_override) ($SRC/$PROFILE)"; fi
+@@ -111,6 +120,7 @@
+   local saved; saved=$(sget debug.xegfxaccel_iop_xe_boost_floor)
+   # a boost in flight means gt_min shows the boost clock; the real floor is what the boost will restore
+   if [ -n "$saved" ] && [ "$saved" != 0 ]; then CUR_GT=$(( T_GT > CUR_GT ? T_GT : CUR_GT )); fi
++  if cm_owned; then CUR_GT=$T_GT; RAMPING=0; write_state; log "power=$SRC (CoreMonitor helper applies its own profile)"; return; fi
+   if [ "$CUR_GT" -le "$T_GT" ]; then CUR_GT=$T_GT; finish_step; else ramp_step; fi
+   log "power=$SRC profile=$PROFILE lpm=$(sget machdep.xcpm.lpm_enabled) floor ${CUR_GT}->${T_GT}"
+ }
+@@ -120,6 +130,7 @@
+   if [ "$CUR_GT" -le "$T_GT" ]; then finish_step; else set_floor "$CUR_GT"; RAMPING=1; write_state; fi
+ }
+ finish_step() {
++  if cm_owned; then RAMPING=0; write_state; return; fi
+   set_floor "$T_GT"
+   sset debug.xegfxaccel_iop_xe_boost_mhz "$T_BM"
+   sset debug.xegfxaccel_iop_xe_boost_hold_ms "$T_HOLD"
+@@ -128,6 +139,8 @@
+   log "power=$SRC applied gt_min=$(sget debug.xegfx_gt_min) boost_us=$(sget debug.xegfxaccel_iop_xe_boost_us) hold_ms=$(sget debug.xegfxaccel_iop_xe_boost_hold_ms) boost_mhz=$(sget debug.xegfxaccel_iop_xe_boost_mhz) lpm=$(sget machdep.xcpm.lpm_enabled)"
+ }
+ reassert() {
++  cm_owned && return
++  [ "$PROFILE" = coremonitor ] && { load_profile; start_transition "${SRC:-$(poll_source)}"; return; }   # flag removed without HUP
+   [ -n "$T_EPP" ] && apply_epp "$T_EPP"
+   [ "$RAMPING" = 1 ] && return
+   [ "$(sget debug.xegfxaccel_iop_xe_boost_floor)" != "0" ] && return   # boost in flight: gt_min legitimately higher
