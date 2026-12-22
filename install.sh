@@ -1,5 +1,5 @@
 #!/bin/bash
-# HP 2.0.0 (was CoreMonitor): main monitoring window opened from Applications, HP icon, app moved to /Applications/HP.app.
+# HP 2.0.1 (camera extension idle busy-loop fixed; 2.0.0: was CoreMonitor): main monitoring window opened from Applications, HP icon, app moved to /Applications/HP.app.
 # 1.3.0: added the "Camera…" window (HP 5MP HD sharpening/noise/scaler controls). Helper unchanged (1.1.1),
 # reinstalled only so it restarts and re-reads the client requirement. Run:  sudo bash install.sh
 # Based on usb/core-monitor-perf-20261216/install.sh. Installs the rebuilt /Applications/CoreMonitor.app (its bundle

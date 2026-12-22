@@ -22,6 +22,8 @@ final class HPDeviceSource: NSObject, CMIOExtensionDeviceSource {
     private let q = DispatchQueue(label: "hp5mphd.ext.state")
     private var status = HPCam.Status()
     private var sinkRunning = false
+    private var sinkClient: CMIOExtensionClient?
+    private var consuming = false   // one consumeSampleBuffer request outstanding at most
     private var timer: DispatchSourceTimer?
     private var lastRealFrame: UInt64 = 0 // DispatchTime uptime ns of last forwarded host frame
     private var descs: [CMVideoFormatDescription] = []
@@ -126,6 +128,7 @@ final class HPDeviceSource: NSObject, CMIOExtensionDeviceSource {
         q.async {
             self.status.running = true
             self.lastRealFrame = 0
+            if let c = self.sinkClient { self.consume(c) }   // host frames are only pulled while a client reads
             let t = DispatchSource.makeTimerSource(flags: .strict, queue: self.q)
             t.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(4))
             t.setEventHandler { [weak self] in self?.tick() }
@@ -202,29 +205,35 @@ final class HPDeviceSource: NSObject, CMIOExtensionDeviceSource {
     func startSink(client: CMIOExtensionClient) {
         q.async {
             self.sinkRunning = true
+            self.sinkClient = client
             self.consume(client)
         }
     }
 
     func stopSink() {
-        q.async { self.sinkRunning = false }
+        q.async { self.sinkRunning = false; self.sinkClient = nil }
     }
 
+    // Runs on q. Pulls host frames only while the sink is started AND a client reads the source stream.
+    // consumeSampleBuffer answers at once with (nil, no error) when the host queue is empty; re-requesting
+    // immediately was a busy loop of XPC round trips (~50% CPU here and in registerassistantservice while
+    // the camera sat idle). Idle: no request at all. Empty queue while streaming: wait about one frame.
     private func consume(_ client: CMIOExtensionClient) {
-        guard sinkRunning else { return }
+        guard sinkRunning, status.running, !consuming else { return }
+        consuming = true
         sink.stream.consumeSampleBuffer(from: client) { [weak self] sbuf, seq, _, _, err in
             guard let self = self else { return }
             self.q.async {
+                self.consuming = false
                 if let sbuf = sbuf {
                     self.forward(sbuf)
                     let ns = hostNs(CMClockGetTime(CMClockGetHostTimeClock()))
                     self.sink.stream.notifyScheduledOutputChanged(CMIOExtensionScheduledOutput(sequenceNumber: seq, hostTimeInNanoseconds: ns))
                     self.consume(client)
-                } else if err != nil {
-                    // Avoid a hot loop if the sink keeps failing.
-                    self.q.asyncAfter(deadline: .now() + .milliseconds(50)) { self.consume(client) }
                 } else {
-                    self.consume(client)
+                    // Empty queue (err == nil) or a failing sink: retry after ~1 frame / 50 ms.
+                    let ms = err == nil ? 8 : 50
+                    self.q.asyncAfter(deadline: .now() + .milliseconds(ms)) { self.consume(client) }
                 }
             }
         }
