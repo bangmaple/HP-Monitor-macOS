@@ -1,7 +1,7 @@
 # HP Monitor for macOS
 
 A menu-bar and window system monitor for an **HP ProBook 4 G1i (Intel Arrow Lake, Arc 140T) OpenCore hackintosh**.
-The app is called **HP** (formerly *CoreMonitor*). Bundle id `local.hp.CoreMonitor`, version 2.0.1.
+The app is called **HP** (formerly *CoreMonitor*). Bundle id `local.hp.CoreMonitor`, version 2.1.0.
 
 ## Features
 
@@ -12,6 +12,21 @@ The app is called **HP** (formerly *CoreMonitor*). Bundle id `local.hp.CoreMonit
   applied through a small privileged helper (`local.hp.coremonitor.helper`).
 - **HP 5MP HD** virtual camera: a CoreMediaIO system extension that crops, scales, sharpens and denoises the built-in
   HP webcam feed. Its controls are in the **Camera…** window.
+
+## Changes
+
+- **2.1.0** (app build 10, camera extension 2.1.0 build 14): main window redesigned with shorter labels and four switch
+  tiles (Auto profile, GPU clamp fix, Low Power on AC, Low Power on battery). Helper unchanged (1.1.1). This is the
+  installed build; the new window has no recorded visual or functional check.
+- **2.0.1**: fixes the camera extension's idle busy loop. The CPU saving has no recorded measurement.
+
+sha256 of the 2.1.0 build:
+
+| file | sha256 |
+|---|---|
+| main binary (`CoreMonitor`) | `fdd757e06d72459cb8cab071e4e6ac94fc30ba033e888b8793bbd517561f8c11` |
+| privileged helper | `a6d0b3c27509ed912422129d70e0a9d33a73453e6cf89b71c8c8a968a27f8d3b` |
+| camera extension | `f13a54394920fef9966af4073700db189941375be3c0fceb6f460116ef923844` |
 
 ## Requirements
 
@@ -45,8 +60,9 @@ pins the helper so only this exact app build (by cdhash) can talk to it, and act
 
 It upgrades from helper 1.1.1. On a first install there is no helper yet, so run `sudo FORCE=1 bash install.sh`.
 
-If you use the prebuilt `HP-2.0.0.zip` from Releases instead of building, unzip it next to `install.sh` and
-`SHA256SUMS`. It is ad-hoc signed and not notarized, so either right-click **Open** the first time or run
+The prebuilt `HP-2.0.0.zip` in Releases is the older 2.0.0 and does not match this branch's `SHA256SUMS`, so
+`install.sh` rejects it; build 2.1.0 from source. To install the 2.0.0 zip, use the `v2.0.0` tag's scripts and unzip it
+next to its `install.sh` and `SHA256SUMS`. It is ad-hoc signed and not notarized, so either right-click **Open** the first time or run
 `xattr -dr com.apple.quarantine HP.app`.
 
 ## Rollback

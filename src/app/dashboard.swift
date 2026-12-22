@@ -1,4 +1,4 @@
-// HP app 2.0: main window (opened from Applications / Dock / Launchpad). Layout follows the card style of
+// HP app 2.1: main window (opened from Applications / Dock / Launchpad). Layout follows the card style of
 // phone power-device apps: light gradient header, device hero with the battery level, white rounded cards,
 // big numbers with small units, port-style tiles and a real-time chart. Data comes from the same read-only
 // sources as the menu-bar popover (Sampler snapshot, gPerf live state) plus AppleSmartBattery in the IORegistry.
@@ -97,6 +97,8 @@ final class DashModel: ObservableObject {
 }
 
 // MARK: - building blocks
+// 2.1 layout: one idea per card, labels of one or two words, numbers carry the screen.
+// Switches are Control Center style tiles: the whole tile is the switch, the fill says on or off.
 
 struct Card<Content: View>: View {
     var padding: CGFloat = 14
@@ -122,13 +124,53 @@ struct BigValue: View {
     }
 }
 
-struct Chip: View {
-    let text: String
-    var color: Color = kAccent
+/// A switch drawn as a tile. Tap anywhere on it to flip; filled accent = on.
+struct ToggleTile: View {
+    let icon: String
+    let title: String
+    let isOn: Bool
+    var tint: Color = kAccent
+    var enabled = true
+    let flip: () -> Void
     var body: some View {
-        Text(text).font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
-            .padding(.horizontal, 7).padding(.vertical, 2)
-            .background(RoundedRectangle(cornerRadius: 4).fill(color))
+        Button(action: flip) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isOn ? .white : .secondary)
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(isOn ? tint : Color.secondary.opacity(0.15)))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    Text(isOn ? "On" : "Off").font(.system(size: 11)).foregroundStyle(isOn ? tint : .secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(isOn ? tint.opacity(0.14) : Color(nsColor: .controlBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isOn ? tint.opacity(0.5) : Color.secondary.opacity(0.12)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.5)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+}
+
+struct Stat: View {
+    let title: String
+    let value: String
+    let unit: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 11)).foregroundStyle(.secondary)
+            BigValue(value: value, unit: unit, size: 18)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -139,17 +181,15 @@ struct RowLink: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Card {
-                HStack(spacing: 10) {
-                    Image(systemName: icon).foregroundStyle(kAccent).frame(width: 20)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title).font(.system(size: 13, weight: .semibold))
-                        Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right").foregroundStyle(.tertiary)
-                }
+            HStack(spacing: 10) {
+                Image(systemName: icon).foregroundStyle(kAccent).frame(width: 20)
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text(detail).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
             }
+            .padding(.vertical, 11).padding(.horizontal, 14)
+            .contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
 }
@@ -165,27 +205,28 @@ func fmtMinutes(_ m: Int?) -> String {
 
 struct HeroView: View {
     let bat: BatteryInfo
-    let cpuTemp: Double?
+    let line: String
     var glow: Color { bat.charging || bat.full ? kGood : bat.percent <= 20 ? .orange : kAccent }
     var body: some View {
-        ZStack {
-            Ellipse().fill(glow.opacity(0.35)).frame(width: 220, height: 26).blur(radius: 14).offset(y: 92)
-            Image(systemName: "laptopcomputer")
-                .font(.system(size: 190, weight: .ultraLight))
-                .foregroundStyle(LinearGradient(colors: [Color(white: 0.55), Color(white: 0.30)], startPoint: .top, endPoint: .bottom))
-            VStack(spacing: 2) {
-                if bat.charging { Image(systemName: "bolt.fill").font(.system(size: 18, weight: .bold)).foregroundStyle(.white) }
-                HStack(alignment: .firstTextBaseline, spacing: 1) {
-                    Text(bat.present ? "\(bat.percent)" : "AC").font(.system(size: 40, weight: .bold, design: .rounded)).monospacedDigit()
-                    if bat.present { Text("%").font(.system(size: 18, weight: .bold)) }
-                }.foregroundStyle(.white)
-                Text(cpuTemp.map { String(format: "CPU %.0f°C", $0) } ?? "").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white.opacity(0.9))
+        VStack(spacing: 6) {
+            ZStack {
+                Ellipse().fill(glow.opacity(0.35)).frame(width: 200, height: 22).blur(radius: 14).offset(y: 70)
+                Image(systemName: "laptopcomputer")
+                    .font(.system(size: 150, weight: .ultraLight))
+                    .foregroundStyle(LinearGradient(colors: [Color(white: 0.55), Color(white: 0.30)], startPoint: .top, endPoint: .bottom))
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    if bat.charging { Image(systemName: "bolt.fill").font(.system(size: 16, weight: .bold)) }
+                    Text(bat.present ? "\(bat.percent)" : "AC").font(.system(size: 36, weight: .bold, design: .rounded)).monospacedDigit()
+                    if bat.present { Text("%").font(.system(size: 16, weight: .bold)) }
+                }
+                .foregroundStyle(.white)
+                .frame(width: 118, height: 72)
+                .background(RoundedRectangle(cornerRadius: 9).fill(LinearGradient(colors: [glow, glow.opacity(0.7)], startPoint: .top, endPoint: .bottom)))
+                .offset(y: -11)
             }
-            .frame(width: 150, height: 92)
-            .background(RoundedRectangle(cornerRadius: 10).fill(LinearGradient(colors: [glow, glow.opacity(0.7)], startPoint: .top, endPoint: .bottom)))
-            .offset(y: -14)
+            .frame(height: 165)
+            Text(line).font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary).monospacedDigit()
         }
-        .frame(height: 210)
     }
 }
 
@@ -197,26 +238,32 @@ struct DashboardView: View {
     let openPerf: () -> Void
     let openCamera: () -> Void
 
-    var stateText: String {
+    var heroLine: String {
         let b = m.bat
         if !b.present { return "On AC power" }
         if b.full { return "Fully charged" }
-        return b.charging ? "Charging" : b.external ? "Plugged in, not charging" : "On battery"
+        if b.charging { return b.minutesLeft.map { "Full in \(fmtMinutes($0))" } ?? "Charging" }
+        if b.external { return "Plugged in, not charging" }
+        return b.minutesLeft.map { "\(fmtMinutes($0)) left" } ?? "On battery"
     }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
                 header
-                HeroView(bat: m.bat, cpuTemp: m.snap.tempPkg)
-                RowLink(icon: "gauge.with.dots.needle.67percent", title: perf.live.onAC ? "AC profile" : "Battery profile",
-                        detail: profileDetail, action: openPerf)
-                timeCard
-                inOutCards
-                coreTiles
+                HeroView(bat: m.bat, line: heroLine)
+                controls
+                powerCard
+                chipCard
                 chartCard
-                RowLink(icon: "web.camera", title: "Camera", detail: "HP 5MP HD sharpening, noise, resolution", action: openCamera)
-                infoCard
+                Card(padding: 0) {
+                    VStack(spacing: 0) {
+                        RowLink(icon: "gauge.with.dots.needle.67percent", title: "Performance",
+                                detail: perf.live.onAC ? "AC profile" : "Battery profile", action: openPerf)
+                        Divider().padding(.leading, 44)
+                        RowLink(icon: "web.camera", title: "Camera", detail: "HP 5MP", action: openCamera)
+                    }
+                }
             }
             .padding(.horizontal, 16).padding(.bottom, 18)
         }
@@ -236,90 +283,53 @@ struct DashboardView: View {
         }.padding(.top, 30)
     }
 
-    var profileDetail: String {
-        let L = perf.live
-        func w(_ v: Int) -> String { v > 0 && v < 500 ? "\(v) W" : "--" }
-        return "PL1 \(w(L.effectivePl1)) · PL2 \(w(L.msrPl2)) · PL4 \(w(L.pl4W)) · Low Power \((L.lpmNow ?? 0) != 0 ? "on" : "off")"
-    }
-
-    var timeCard: some View {
-        Card {
-            HStack {
-                Text(m.bat.charging ? "Time to full" : "Remaining time").font(.system(size: 13))
-                Spacer()
-                Text(m.bat.full ? "--" : fmtMinutes(m.bat.minutesLeft)).font(.system(size: 17, weight: .bold, design: .rounded)).monospacedDigit()
+    // The four switches people flip; everything else lives behind Performance.
+    var controls: some View {
+        let L = perf.live, ok = perf.helperOK
+        return LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+            ToggleTile(icon: "bolt.horizontal.circle", title: "Auto profile", isOn: perf.control, enabled: ok) {
+                perf.setControl(!perf.control)
+            }.help("CoreMonitor applies the AC or battery profile on plug, unplug and wake")
+            ToggleTile(icon: "cpu", title: "GPU clamp fix", isOn: perf.autoclamp, enabled: ok) {
+                perf.setAutoclamp(!perf.autoclamp)
+            }.help("Clears the GPU 100 MHz clamp automatically")
+            ToggleTile(icon: "leaf", title: "Low Power on AC", isOn: L.lpmAC == 1, tint: kGood, enabled: ok) {
+                perf.setLPM(scope: "ac", on: L.lpmAC != 1)
+            }
+            ToggleTile(icon: "battery.50", title: "Low Power on battery", isOn: L.lpmBatt == 1, tint: kGood, enabled: ok) {
+                perf.setLPM(scope: "battery", on: L.lpmBatt != 1)
             }
         }
     }
 
-    var inOutCards: some View {
+    var powerCard: some View {
         let b = m.bat
         let into = max(0, b.watts), out = max(0, -b.watts)
-        return HStack(alignment: .top, spacing: 12) {
-            Card {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Input").font(.system(size: 13, weight: .semibold))
-                    BigValue(value: b.external ? fmt1(into + (m.snap.pkgW ?? 0)) : "0", unit: "W")
-                    Divider()
-                    HStack { Text("Adapter"); if b.external { Image(systemName: "bolt.fill").foregroundStyle(kGood) } }
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                    BigValue(value: b.adapterW.map(String.init) ?? "--", unit: "W max", size: 15)
-                    Text("Into battery").font(.system(size: 11)).foregroundStyle(.secondary)
-                    BigValue(value: fmt1(into), unit: "W", size: 15)
-                }
-            }
-            Card {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack { Text("Output").font(.system(size: 13, weight: .semibold)); Spacer(); Text(stateText).font(.system(size: 10)).foregroundStyle(kAccent) }
-                    BigValue(value: fmt1(m.snap.pkgW), unit: "W")
-                    Divider()
-                    Text("CPU cores / GPU").font(.system(size: 11)).foregroundStyle(.secondary)
-                    BigValue(value: "\(fmt1(m.snap.coresW)) / \(fmt1(m.snap.gtW))", unit: "W", size: 15)
-                    Text("From battery").font(.system(size: 11)).foregroundStyle(.secondary)
-                    BigValue(value: fmt1(out), unit: "W", size: 15)
-                }
+        return Card {
+            HStack(alignment: .top) {
+                Stat(title: "Input", value: b.external ? fmt1(into + (m.snap.pkgW ?? 0)) : "0", unit: "W")
+                Stat(title: "Output", value: fmt1(m.snap.pkgW), unit: "W")
+                Stat(title: b.external ? "Into battery" : "From battery", value: fmt1(b.external ? into : out), unit: "W")
             }
         }
     }
 
-    var coreTiles: some View {
-        let cl = m.snap.clusters
-        return HStack(alignment: .top, spacing: 12) {
-            Card {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Processor").font(.system(size: 13, weight: .semibold))
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 12) {
-                        ForEach(cl.filter { $0.id < 3 }) { c in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Chip(text: kClusterShort[min(c.id, 3)], color: clusterColor(c.id))
-                                BigValue(value: String(format: "%.0f", c.util), unit: "%", size: 18)
-                                Text("\(c.cores.count) cores · \(c.avgMHz.map { String(format: "%.0f MHz", $0) } ?? "--")")
-                                    .font(.system(size: 10)).foregroundStyle(.secondary)
-                            }
-                        }
-                        VStack(alignment: .leading, spacing: 3) {
-                            Chip(text: "PKG", color: .gray)
-                            BigValue(value: fmt0(m.snap.tempPkg), unit: "°C", size: 18)
-                            Text("core max \(fmt0(m.snap.tempCoreMax)) °C").font(.system(size: 10)).foregroundStyle(.secondary)
-                        }
+    var chipCard: some View {
+        let cl = m.snap.clusters.filter { $0.id < 3 }
+        return Card {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top) {
+                    ForEach(cl) { c in
+                        Stat(title: ["Performance", "Efficiency", "Low power"][c.id], value: String(format: "%.0f", c.util), unit: "%")
                     }
+                }
+                Divider()
+                HStack(alignment: .top) {
+                    Stat(title: "Graphics", value: perf.live.gt.ok ? "\(perf.live.gt.act)" : "--", unit: "MHz")
+                    Stat(title: "CPU", value: fmt0(m.snap.tempPkg), unit: "°C")
+                    Stat(title: "Battery", value: fmt1(m.bat.tempC), unit: "°C")
                 }
             }
-            Card {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Graphics").font(.system(size: 13, weight: .semibold))
-                    VStack(alignment: .leading, spacing: 3) {
-                        Chip(text: "GT")
-                        BigValue(value: perf.live.gt.ok ? "\(perf.live.gt.act)" : "--", unit: "MHz", size: 18)
-                        Text("max \(perf.live.gt.max) MHz").font(.system(size: 10)).foregroundStyle(.secondary)
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        Chip(text: "BAT", color: kGood)
-                        BigValue(value: fmt1(m.bat.tempC), unit: "°C", size: 18)
-                        Text("\(m.bat.cycles) cycles · health \(m.bat.healthPct)%").font(.system(size: 10)).foregroundStyle(.secondary)
-                    }
-                }
-            }.frame(width: 150)
         }
     }
 
@@ -327,12 +337,11 @@ struct DashboardView: View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Real-time Data").font(.system(size: 13, weight: .semibold))
+                    BigValue(value: fmt1(m.series.last?.v), unit: m.unit, size: 20)
                     Spacer()
                     Picker("", selection: $m.chart) { ForEach(ChartKind.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
                         .pickerStyle(.segmented).labelsHidden().frame(width: 230)
                 }
-                BigValue(value: fmt1(m.series.last?.v), unit: m.unit, size: 20)
                 Chart(m.series) { p in
                     AreaMark(x: .value("t", p.t), y: .value(m.unit, p.v))
                         .foregroundStyle(LinearGradient(colors: [kAccent.opacity(0.35), kAccent.opacity(0.02)], startPoint: .top, endPoint: .bottom))
@@ -342,22 +351,13 @@ struct DashboardView: View {
                 }
                 .chartXAxis { AxisMarks(values: .stride(by: .minute)) { _ in AxisGridLine(); AxisValueLabel(format: .dateTime.hour().minute()) } }
                 .chartYScale(domain: .automatic(includesZero: true))
-                .frame(height: 150)
+                .frame(height: 140)
                 .animation(nil, value: m.series.count)
             }
         }
     }
-
-    var infoCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Limits").font(.system(size: 13, weight: .semibold))
-                Text(m.snap.limits.isEmpty ? "none" : m.snap.limits).font(.system(size: 11)).foregroundStyle(.secondary)
-                if let f = perf.live.fanStatus { Text("Fan: \(f)").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2) }
-            }
-        }
-    }
 }
+
 
 // MARK: - window
 

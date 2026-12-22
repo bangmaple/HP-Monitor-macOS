@@ -1,5 +1,5 @@
 #!/bin/bash
-# Reproducible build of HP.app 2.0.1 (formerly CoreMonitor.app 1.3.0 (with the embedded HP 5MP HD camera extension) + its privileged helper with Command Line Tools only (no Xcode).
+# Reproducible build of HP.app 2.1.0 (formerly CoreMonitor.app 1.3.0 (with the embedded HP 5MP HD camera extension) + its privileged helper with Command Line Tools only (no Xcode).
 # The ThinkBookHWPFix 1.2.0 kext is prebuilt in kext/ (see kext/README section in README.md for its build command).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -35,7 +35,7 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 EXT="$APP/Contents/Library/SystemExtensions/$EXT_ID.systemextension"
 mkdir -p "$EXT/Contents/MacOS"
 cp "$EXT_ID" "$EXT/Contents/MacOS/$EXT_ID"
-sed -e "s/@VERSION@/${CAM_VERSION:-2.0.1}/g" -e "s/@BUILD@/${CAM_BUILD:-14}/g" "$SRC/camera/Extension-Info.plist" > "$EXT/Contents/Info.plist"
+sed -e "s/@VERSION@/${CAM_VERSION:-2.1.0}/g" -e "s/@BUILD@/${CAM_BUILD:-14}/g" "$SRC/camera/Extension-Info.plist" > "$EXT/Contents/Info.plist"
 plutil -lint "$EXT/Contents/Info.plist" >/dev/null
 codesign --force --sign - --timestamp=none --identifier "$EXT_ID" --entitlements "$SRC/camera/Extension.entitlements" "$EXT"
 codesign --force --sign - --identifier local.hp.coremonitor.helper "$APP/Contents/Library/LaunchServices/local.hp.coremonitor.helper"
