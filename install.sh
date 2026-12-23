@@ -1,9 +1,9 @@
 #!/bin/bash
-# Install HP 2.2.0 over HP 2.1.0. Run:  sudo bash install.sh
-# Changes: /Applications/HP.app, the helper's client requirement (pinned to this app's cdhash) and a helper restart.
-# The helper (1.1.1) and the camera extension (2.1.0 build 14) are the same bytes as in 2.1.0.
+# Install HP 2.2.1 (helper 1.1.2) over HP 2.2.0 (helper 1.1.1). Run:  sudo bash install.sh
+# Changes: /Applications/HP.app, the helper, its client requirement (pinned to this app's cdhash) and a helper restart.
+# The camera extension (2.1.0 build 14) is the same bytes as in 2.2.0.
 # Does not touch profiles.plist, xegfx-hp-tune.sh, the owner flag, Low Power Mode, NVRAM, boot-args or OCBOOT.
-# Backup: /Library/Application Support/CoreMonitor/backup/pre-2.2.0-<time>/   Undo: sudo bash rollback.sh
+# Backup: /Library/Application Support/CoreMonitor/backup/pre-2.2.1-<time>/   Undo: sudo bash rollback.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo bash $0"; exit 1; }
@@ -25,19 +25,19 @@ codesign --verify --strict --deep "$APP_SRC"
 CDH=$(codesign -dvvv "$APP_SRC" 2>&1 | sed -n 's/^CDHash=//p')
 [ -n "$CDH" ] || { echo "could not read the app cdhash, nothing changed"; exit 1; }
 CUR=$(sha "$HELPER")
-if [ "$CUR" != "$HELPER_111_SHA" ] && [ "${FORCE:-0}" != 1 ]; then
-  echo "installed helper sha '$CUR' is not 1.1.1, nothing changed (FORCE=1 to install anyway)"; exit 1
+if [ "$CUR" != "$HELPER_111_SHA" ] && [ "$CUR" != "$(sha "$HELPER_SRC")" ] && [ "${FORCE:-0}" != 1 ]; then
+  echo "installed helper sha '$CUR' is neither 1.1.1 nor this kit's, nothing changed (FORCE=1 to install anyway)"; exit 1
 fi
 
 echo "== copying the new app next to the old one"
-NEW="$APPS/.HP-2.2.0.new"
+NEW="$APPS/.HP-2.2.1.new"
 rm -rf "$NEW"; ditto "$APP_SRC" "$NEW"
 codesign --verify --strict --deep "$NEW"
 
 if [ "$(sha "$APPS/HP.app/Contents/MacOS/CoreMonitor")" = "$(sha "$APP_SRC/Contents/MacOS/CoreMonitor")" ]; then
   echo "== this build is already installed: keeping the earlier backup"
 else
-  BK="$SUP/backup/pre-2.2.0-$(date +%Y%m%d-%H%M%S)"
+  BK="$SUP/backup/pre-2.2.1-$(date +%Y%m%d-%H%M%S)"
   echo "== backup: $BK"
   mkdir -p "$BK"; chmod 755 "$SUP" "$SUP/backup" "$BK"
   for a in HP.app CoreMonitor.app; do if [ -d "$APPS/$a" ]; then ditto "$APPS/$a" "$BK/$a"; fi; done
@@ -77,4 +77,4 @@ echo "== opening HP for $USER_NAME"
 sudo -u "$USER_NAME" open "$APPS/HP.app" || true
 sleep 5
 tail -3 /Library/Logs/CoreMonitor/helper.log 2>/dev/null || true
-echo "Done. Expect 'helper 1.1.1 start' above. Undo: sudo bash $HERE/rollback.sh"
+echo "Done. Expect 'helper 1.1.2 start' above. Undo: sudo bash $HERE/rollback.sh"

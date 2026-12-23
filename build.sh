@@ -1,7 +1,7 @@
 #!/bin/bash
-# Reproducible build of HP.app 2.2.0 (formerly CoreMonitor.app), its camera extension and its privileged helper.
-# Command Line Tools only (no Xcode). The helper (1.1.1) and the camera extension (2.1.0 build 14) build to the same
-# bytes as in 2.1.0.
+# Reproducible build of HP.app 2.2.1 (formerly CoreMonitor.app), its camera extension and its privileged helper.
+# Command Line Tools only (no Xcode). The camera extension (2.1.0 build 14) builds to the same bytes as in 2.1.0;
+# the helper is 1.1.2.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/src"

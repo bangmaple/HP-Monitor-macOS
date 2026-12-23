@@ -1,9 +1,9 @@
 # HP Monitor for macOS
 
 A menu-bar and window system monitor for an **HP ProBook 4 G1i (Intel Arrow Lake, Arc 140T) OpenCore hackintosh**.
-The app is called **HP** (formerly *CoreMonitor*). Bundle id `local.hp.CoreMonitor`, version 2.2.0.
+The app is called **HP** (formerly *CoreMonitor*). Bundle id `local.hp.CoreMonitor`, version 2.2.1.
 
-**Status: 2.2.0 is installed on the HP** (main binary and helper checked by hash).
+**Status: 2.2.1 is only staged. The HP runs 2.2.0.** 2.2.1 has not been installed or tried with a real charger.
 
 ## Features
 
@@ -43,6 +43,9 @@ Left out on purpose:
 
 ## Changes
 
+- **2.2.1** (app build 12, helper 1.1.2): after a plug-in the helper raises PL1/PL2 to the AC profile at once instead of
+  after 2 s, and does less when idle. Details under "Charger changes" and "Idle cost". Camera extension, profile
+  defaults and window design are unchanged.
 - **2.2.0** (app build 11): new window with 12 pages, history up to 6 hours, alerts, requested against in-use values,
   Undo for a profile change, and a hardware read-back after saving. `rollback.sh` works again: the 2.1.0 script looked
   for `CoreMonitor.app` and always stopped after an HP.app upgrade. The helper (1.1.1), the camera extension (2.1.0
@@ -50,34 +53,66 @@ Left out on purpose:
 - **2.1.0** (app build 10): main window redesigned with four switch tiles.
 - **2.0.1**: fixes the camera extension's idle busy loop. The CPU saving has no recorded measurement.
 
-sha256 of the 2.2.0 build:
+sha256 of the 2.2.1 build:
 
 | file | sha256 |
 |---|---|
-| main binary (`CoreMonitor`) | `963c005459c4c5ffe54e504c58c015abbbf19abdcd31924006db26da0784722f` |
-| privileged helper | `a6d0b3c27509ed912422129d70e0a9d33a73453e6cf89b71c8c8a968a27f8d3b` |
-| camera extension | `f13a54394920fef9966af4073700db189941375be3c0fceb6f460116ef923844` |
+| main binary (`CoreMonitor`) | `1e63f035338b3b2924d13c707c9940a626b5c0064dd25593a43083aa61d69c85` |
+| privileged helper 1.1.2 | `21254b5bf6233cd98cdc1968f6bc8f8f2bb3161e6db177d675e734a1ac168126` |
+| camera extension (unchanged) | `f13a54394920fef9966af4073700db189941375be3c0fceb6f460116ef923844` |
 
-App cdhash: `cd5b4fb7b601bb0fd56fce136f86302766c9d431`
+App cdhash: `7a076d7e0a665792ac9c3f463c998fffb6792b4c`
+
+### Charger changes
+
+Helper 1.1.0 applied a profile the moment the power source changed. 1.1.1 (2026-12-17) added a 2 s wait, because at one
+unplug it had lowered the GPU floor in the middle of the slowdown. The wait was put on both directions, so a plug-in kept
+the battery profile's 45/65 W for about 2.2 s.
+
+| | 1.1.1 | 1.1.2 |
+|---|---|---|
+| plug in: PL1/PL2 that go up | after 2 s | at once |
+| plug in: everything else in the AC profile | after 2 s | after 2 s |
+| unplug: battery profile | after 2 s, GPU floor 10 s later | the same |
+| out and back in within 2 s | nothing written | nothing written |
+| in and out within 2 s | nothing written | limits go up, and down again 2 s after the last change |
+
+- "At once" means when macOS reports the charger, not when the plug goes in.
+- The early step writes only PL1 and PL2, only upwards, and only when macOS reports AC power for certain.
+- It never writes BD PROCHOT. The 95 °C guard is in ThinkBookHWPFix and is not changed. A guard trip on battery still
+  stays in force after a plug-in.
+- **This is not claimed to fix the 2-3 s GPU slowdown on plug and unplug.** No measurement links the two.
+- The kill switch still works: with `/Library/Application Support/CoreMonitor/no-debounce` present, the whole profile is
+  applied at once in both directions, as in 1.1.0.
+
+### Idle cost
+
+- The helper rewrote `/var/run/coremonitor-helper.state` every 15 s. It now writes only when the content changed. CPU per
+  15 s check, against a fake kernel: 121-131 us before, 2.6-3.0 us after. The installed helper already used only about
+  0.01% of one core, so this mostly saves file writes.
+- On every power-source notification, battery percentage included, the app started `pmset` twice and called the helper,
+  also with nothing on screen. It now does that once, when the window or popover is next opened.
+- The installed 2.2.0 app used about 0.3-0.4% of one core. Most of that is the menu-bar sampling every 2 s, which is unchanged.
+
+Left alone, because each is a trade-off:
+
+- the menu-bar interval of 2 s
+- the camera code's check once a second; it also detects stalls and stops the camera when idle
+- the helper's 15 s check, which repairs values the firmware changed
+- the second SMC call per sensor that asks for its data type each time
+- the 2 s wait starts again at every notification, so a charger with a bad contact can postpone the change
 
 ### What is tested
 
-- Two builds are identical. `test.sh` passes: 45 checks plus the filter that refuses `debug.arlhwp*` names.
-- Every page was rendered offscreen in light and dark, at full size and at 560 x 440.
-- Install, second install, rollback and a damaged kit were run on a copy, with `launchctl`, `pkill` and `sudo` replaced
-  by stubs. Rollback gave back 2.1.0 exactly.
-- CPU cost, 15 to 20 s samples on this laptop, in percent of one core:
+- Two builds are identical. `test.sh` passes: 37 helper checks (plug, unplug, short plug, short unplug, rapid toggling,
+  unknown source, control off, refused writes, BD PROCHOT guard, saved profiles, Undo, state file, kill switch), 49 app
+  checks and the name filter. The helper tests run the real helper code against a fake kernel and power source.
+- The same 37 checks against the 1.1.1 logic: 7 fail, which are the behaviours changed here. Two of them are saving a profile
+  and Undo during the 2 s after a plug-in: 1.1.1 kept applying the battery profile then.
+- Install, second install and rollback were run on a copy, with `launchctl`, `pkill`, `sudo` and `open` replaced by stubs.
 
-| | 2.1.0 | 2.2.0 |
-|---|---|---|
-| sampling, window hidden | 0.29 | 0.12 |
-| sampling, window visible | 0.29 | 0.49 (it reads more) |
-| Overview redrawn once a second, offscreen | 90 | 2.7 |
-
-  The offscreen figure forces a full redraw, so it compares the two versions but is not the cost in daily use.
-
-Not tested, because it needs the installed app: every control that writes, the helper connection, the camera controls,
-notifications, keyboard focus, hover on charts, and CPU use with the real window.
+Not tested: a real charger change with this helper, the installed app and its helper connection, and idle CPU of the new
+app and helper on the machine.
 
 ## Requirements
 
@@ -108,8 +143,8 @@ sudo bash install.sh
 ```
 
 It checks `SHA256SUMS` and the signature, saves the current app, helper and settings to
-`/Library/Application Support/CoreMonitor/backup/pre-2.2.0-<time>/`, replaces `/Applications/HP.app`, allows only this
-app build (by cdhash) to use the helper, restarts the helper and opens the app. Saved profiles are kept. Running it
+`/Library/Application Support/CoreMonitor/backup/pre-2.2.1-<time>/`, replaces `/Applications/HP.app`, allows only this
+app build (by cdhash) to use the helper, replaces and restarts the helper and opens the app. Saved profiles are kept. Running it
 again keeps the first backup.
 
 **BD PROCHOT:** restarting the helper applies the saved profile again. If that profile disables BD PROCHOT, it is
@@ -118,10 +153,14 @@ switched off again even if the temperature guard had turned it back on. The guar
 
 Then check:
 
-1. The System page shows version 2.2.0 (11) and "Privileged helper" with version 1.1.1.
-2. Performance shows your saved profiles under "Requested and in use".
-3. Save a small change to the active profile, read the result line, then press Undo.
-4. Camera shows its settings after a few seconds.
+1. The System page shows version 2.2.1 (12) and "Privileged helper" with version 1.1.2.
+2. On battery for at least 20 s, plug the charger in. `tail -5 /Library/Logs/CoreMonitor/helper.log` should show
+   `plugged in, limits raised at once: mmio_pl1 45->1024 msr_pl1 45->1024 mmio_pl2 65->1024`, and about 2 s later a
+   `power=AC` line.
+3. Unplug. About 2 s later there is one `power=battery` line with `1024->45` and `1024->65`, and about 11 s after that a
+   `floor hold over` line.
+4. Plug in and pull out again within a second. The log ends with a `power=battery` line.
+5. Performance shows your saved profiles. Save a small change, then press Undo.
 
 On a first install there is no helper yet: run `sudo FORCE=1 bash install.sh`.
 
@@ -131,7 +170,7 @@ On a first install there is no helper yet: run `sudo FORCE=1 bash install.sh`.
 sudo bash rollback.sh
 ```
 
-It restores the newest complete `pre-2.2.0-*` backup: app, helper and client requirement. It stops without changes if
+It restores the newest complete `pre-2.2.1-*` backup: app, helper and client requirement. It stops without changes if
 the saved app and client requirement do not belong together. Profiles are left as they are.
 
 To remove the app: delete `/Applications/HP.app`, run `sudo launchctl bootout system/local.hp.coremonitor.helper`, then
@@ -146,7 +185,7 @@ src/helper/   privileged helper (C) and its LaunchDaemon plist
 src/camera/   HP 5MP HD virtual camera system extension + host-side code
 src/tune/     companion xegfx-hp-tune.sh and its diff
 tools/        make-icon.swift (draws AppIcon)
-tests/        unit checks, run by test.sh
+tests/        unit checks and helper power-source tests, run by test.sh
 ```
 
 ## Notes

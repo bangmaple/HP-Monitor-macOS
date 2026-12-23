@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         gOpenCamera = { [weak self] in self?.open(.camera) }
         gOpenDashboard = { [weak self] in self?.showDashboard() }
         gPerf.refresh(full: true)
+        gPerf.onScreen = { [weak self] in self?.interval == 1 }
         startCameraEngine()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
@@ -90,7 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         interval = want
         timer?.cancel(); timer = nil
         guard want > 0 else { return }
-        if want == 1 { lastPerf = 0; pageData() }
+        if want == 1 { lastPerf = 0; gPerf.refreshIfStale(); pageData() }
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + (want == 1 ? 0.25 : want), repeating: want, leeway: .milliseconds(want == 1 ? 150 : 400))
         t.setEventHandler { [weak self] in self?.tick() }

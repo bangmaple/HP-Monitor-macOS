@@ -319,11 +319,18 @@ final class PerfModel: ObservableObject {
             psSource = src
         }
         NotificationCenter.default.addObserver(forName: Notification.Name("CMPowerSourceChanged"), object: nil, queue: .main) { [weak self] _ in
-            self?.refresh(full: true)
+            // 2.2.1: with nothing on screen, only remember it. A full refresh starts pmset twice and wakes the helper.
+            guard let self else { return }
+            if self.onScreen() { self.refresh(full: true) } else { self.stale = true }
         }
     }
 
+    var onScreen: () -> Bool = { true }          // set by AppDelegate: main window or popover visible
+    private(set) var stale = false               // the power source changed while nothing was on screen
+    func refreshIfStale() { if stale { refresh(full: true) } }
+
     func refresh(full: Bool, then: (() -> Void)? = nil) {
+        if full { stale = false }
         var l = readPerfLive()
         let keep = live
         l.lpmNow = keep.lpmNow; l.lpmAC = keep.lpmAC; l.lpmBatt = keep.lpmBatt

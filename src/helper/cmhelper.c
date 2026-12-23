@@ -34,14 +34,16 @@
 #include <fcntl.h>
 #include <errno.h>
 
-#define HELPER_VERSION   "1.1.1"
+#define HELPER_VERSION   "1.1.2"
 #define SERVICE_NAME     "local.hp.coremonitor.helper"
+#ifndef DIR_SUPPORT        // tests/helper_test.c points these three at a temporary folder
 #define DIR_SUPPORT      "/Library/Application Support/CoreMonitor"
+#define DIR_LOG          "/Library/Logs/CoreMonitor"
+#define FILE_STATE       "/var/run/coremonitor-helper.state"
+#endif
 #define FILE_REQ         DIR_SUPPORT "/client-requirement"
 #define FILE_PROFILES    DIR_SUPPORT "/profiles.plist"
 #define FILE_OWNER       DIR_SUPPORT "/owns-cpu-gpu"
-#define FILE_STATE       "/var/run/coremonitor-helper.state"
-#define DIR_LOG          "/Library/Logs/CoreMonitor"
 #define FILE_LOG         DIR_LOG "/helper.log"
 #define TUNE_PIDFILE     "/var/run/hp-power-switch.pid"
 // 1.1.1 kill switch: this file exists -> 1.1.0 behaviour (apply at once on a power-source change, no floor hold)
@@ -119,6 +121,7 @@ static int gBdWroteZero = 0;   // we requested BD PROCHOT off
 static int gBdTripLatched = 0; // kernel guard re-enabled it (>= bd_templimit): do not disable again until the user re-applies
 static unsigned gPsGen = 0;    // 1.1.1: bumped by every power-source change; a newer change cancels the older debounce
 static int gPsPending = 0;     // 1.1.1: debounce running: periodic() leaves the knobs alone
+static int gRaised = 0;        // 1.1.2: raise_limits ran in this debounce, so the full profile is still owed
 static time_t gLowerHoldUntil = 0; // 1.1.1: monotonic s; until then gpu_set_min refuses to LOWER the floor
 static time_t mono(void) { return (time_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000000ULL); }
 static int legacy(void) { struct stat st; return stat(FILE_LEGACY, &st) == 0; }
@@ -300,6 +303,7 @@ static int failed_has(const char *n, int v) {
 static void failed_add(const char *n, int v) {
     for (int i = 0; i < 16; i++) if (!gFailed[i].name || gFailed[i].name == n) { gFailed[i].name = n; gFailed[i].val = v; return; }
 }
+static const char *const kPL[4] = { "debug.hphwp.mmio_pl1", "debug.hphwp.msr_pl1", "debug.hphwp.mmio_pl2", "debug.hphwp.msr_pl2" };
 static void set_if(const char *name, int want, char *out, size_t cap) {
     int cur = 0;
     if (sc_get_int(name, &cur) != 0) { ap(out, cap, " %s=n/a", name + 12); return; }
@@ -325,10 +329,10 @@ static void apply_profile(const char *why) {
     if (v >= 117) {
         // PL1/PL2: MSR 0x610 and MMIO 0x59A0 together (the CPU uses the lower). MSR PL2 writes are ignored by this
         // CPU's firmware (msr_pl2 err=4); MMIO PL2 is the effective one.
-        set_if("debug.hphwp.mmio_pl1", p->pl1, out, sizeof out);
-        set_if("debug.hphwp.msr_pl1", p->pl1, out, sizeof out);
-        set_if("debug.hphwp.mmio_pl2", p->pl2, out, sizeof out);
-        set_if("debug.hphwp.msr_pl2", p->pl2, out, sizeof out);
+        set_if(kPL[0], p->pl1, out, sizeof out);
+        set_if(kPL[1], p->pl1, out, sizeof out);
+        set_if(kPL[2], p->pl2, out, sizeof out);
+        set_if(kPL[3], p->pl2, out, sizeof out);
     }
     if (v >= 120) {
         if (p->pl3 != -1) set_if("debug.hphwp.pl3", p->pl3, out, sizeof out);
@@ -357,28 +361,48 @@ static void apply_profile(const char *why) {
     }
 }
 
+// 1.1.2: a charger was plugged in: raise PL1/PL2 to the AC profile without waiting for the debounce. Only those four, and
+// only upwards. Everything else (GT floor, turbo, PL4, BD PROCHOT and its guard latch) is left to apply_profile after the
+// delay. A refused write is not remembered: apply_profile tries it again.
+static void raise_limits(void) {
+    if (!gCfg.control || hphwp_version() < 117) return;
+    const int want[4] = { gCfg.ac.pl1, gCfg.ac.pl1, gCfg.ac.pl2, gCfg.ac.pl2 };
+    char out[256] = "";
+    for (int i = 0; i < 4; i++) {
+        int cur = 0;
+        if (sc_get_int(kPL[i], &cur) != 0 || want[i] <= cur || failed_has(kPL[i], want[i])) continue;
+        int rc = sc_set_int(kPL[i], want[i]);
+        ap(out, sizeof out, " %s %d->%d%s", kPL[i] + 12, cur, want[i], rc ? "(refused, retried after the delay)" : "");
+    }
+    if (out[0]) logf_("plugged in, limits raised at once:%s", out);
+}
+
 static void write_state(void) {
+    static char last[sizeof gLastApply + 256] = "";
+    char now[sizeof last];
+    snprintf(now, sizeof now, "version=%s\ncontrol=%d\nautoclamp=%d\nsource=%s\nclamp_clears=%d\nlast=%s\n", HELPER_VERSION, gCfg.control,
+             gCfg.autoclamp, gSourceAC == 1 ? "ac" : gSourceAC == 0 ? "battery" : "?", gClampClears, gLastApply);
+    if (!strcmp(now, last) && access(FILE_STATE, F_OK) == 0) return;   // 1.1.2: was rewritten every 15 s
     FILE *f = fopen(FILE_STATE ".tmp", "w");
     if (!f) return;
-    fprintf(f, "version=%s\ncontrol=%d\nautoclamp=%d\nsource=%s\nclamp_clears=%d\nlast=%s\n", HELPER_VERSION, gCfg.control,
-            gCfg.autoclamp, gSourceAC == 1 ? "ac" : gSourceAC == 0 ? "battery" : "?", gClampClears, gLastApply);
+    fputs(now, f);
     fchmod(fileno(f), 0644);
-    fclose(f);
-    rename(FILE_STATE ".tmp", FILE_STATE);
+    if (fclose(f) == 0 && rename(FILE_STATE ".tmp", FILE_STATE) == 0) snprintf(last, sizeof last, "%s", now);
 }
 
 // ---------------------------------------------------------------- power source / wake / periodic
-static int source_is_ac(void) {
+static int source_read(void) {   // 1 AC, 0 battery, -1 not known
     CFTypeRef info = IOPSCopyPowerSourcesInfo();
-    if (!info) return 1;
+    if (!info) return -1;
     CFStringRef t = IOPSGetProvidingPowerSourceType(info);
-    int ac = !(t && CFEqual(t, CFSTR(kIOPMBatteryPowerKey)));
+    int s = !t ? -1 : CFEqual(t, CFSTR(kIOPMACPowerKey)) ? 1 : CFEqual(t, CFSTR(kIOPMBatteryPowerKey)) ? 0 : -1;
     CFRelease(info);
-    return ac;
+    return s;
 }
+static int source_is_ac(void) { return source_read() != 0; }
 static void ps_changed(void *ctx) {
     (void)ctx;
-    int ac = source_is_ac();
+    int src = source_read(), ac = src != 0;
     if (legacy()) {   // 1.1.0
         if (ac == gSourceAC) return;
         gSourceAC = ac;
@@ -387,16 +411,19 @@ static void ps_changed(void *ctx) {
         return;
     }
     // 1.1.1: the unplug instant is busy (firmware _Q06 -> SW-SMI, powerd, battery polls, display): apply only after the
-    // source has been stable DEBOUNCE_SEC, and lower the GT floor LOWER_HOLD_SEC after that (raises go at once)
+    // source has been stable DEBOUNCE_SEC, and lower the GT floor LOWER_HOLD_SEC after that.
+    // 1.1.2: that is an unplug problem. On a plug-in the battery's PL1/PL2 are raised here, before the delay.
     if (ac == gSourceAC && !gPsPending) return;   // battery-percent updates etc.
     unsigned gen = ++gPsGen;
     gPsPending = 1;
     gLowerHoldUntil = mono() + DEBOUNCE_SEC + LOWER_HOLD_SEC;
+    if (src == 1 && gSourceAC != 1) { gSourceAC = 1; gRaised = 1; raise_limits(); }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, DEBOUNCE_SEC * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (gen != gPsGen) return;
         gPsPending = 0;
         int now = source_is_ac();
-        if (now == gSourceAC) return;   // flapped back
+        if (now == gSourceAC && !gRaised) return;   // flapped back
+        gRaised = 0;
         gSourceAC = now;
         apply_profile(now ? "power=AC" : "power=battery");
         write_state();

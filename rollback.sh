@@ -1,6 +1,6 @@
 #!/bin/bash
 # Put back the app, helper and client requirement that install.sh saved. Run:  sudo bash rollback.sh [backup folder]
-# Without an argument it takes the newest complete backup/pre-2.2.0-*. profiles.plist is left as it is.
+# Without an argument it takes the newest complete backup/pre-2.2.1-*. profiles.plist is left as it is.
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo bash $0"; exit 1; }
 USER_NAME="${SUDO_USER:-$(stat -f %Su /dev/console)}"
@@ -12,9 +12,9 @@ PLIST="/Library/LaunchDaemons/$LABEL.plist"
 
 BK="${1:-}"
 if [ -z "$BK" ]; then
-  for d in "$SUP"/backup/pre-2.2.0-*; do if [ -f "$d/complete" ]; then BK="$d"; fi; done
+  for d in "$SUP"/backup/pre-2.2.1-*; do if [ -f "$d/complete" ]; then BK="$d"; fi; done
 fi
-[ -n "$BK" ] || { echo "no complete backup in $SUP/backup/pre-2.2.0-*, nothing changed"; exit 1; }
+[ -n "$BK" ] || { echo "no complete backup in $SUP/backup/pre-2.2.1-*, nothing changed"; exit 1; }
 APP=""
 for a in CoreMonitor.app HP.app; do if [ -d "$BK/$a" ]; then APP="$a"; fi; done
 [ -n "$APP" ] || { echo "no app in $BK, nothing changed"; exit 1; }

@@ -112,5 +112,18 @@ for (n, c, bg, least) in [
     check(r >= least, "\(n) contrast \(String(format: "%.2f", r)), needs \(least)")
 }
 
+// a power-source change with nothing on screen is remembered, not refreshed (a refresh starts pmset and calls the helper)
+let hidden = PerfModel()
+hidden.assumeHelper = true; hidden.onScreen = { false }
+let ping = Notification.Name("CMPowerSourceChanged")
+NotificationCenter.default.post(name: ping, object: nil)
+check(hidden.stale && !hidden.helperOK, "hidden: the change is only remembered")
+hidden.refreshIfStale()
+check(!hidden.stale && hidden.helperOK, "shown again: refreshed once")
+hidden.helperOK = false; hidden.refreshIfStale()
+check(!hidden.helperOK, "nothing to catch up on: no refresh")
+hidden.onScreen = { true }; NotificationCenter.default.post(name: ping, object: nil)
+check(hidden.helperOK && !hidden.stale, "visible: refreshed at once")
+
 print("\(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)
