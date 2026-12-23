@@ -1,2 +1,5 @@
-fdd757e06d72459cb8cab071e4e6ac94fc30ba033e888b8793bbd517561f8c11  HP.app/Contents/MacOS/CoreMonitor
+963c005459c4c5ffe54e504c58c015abbbf19abdcd31924006db26da0784722f  HP.app/Contents/MacOS/CoreMonitor
 a6d0b3c27509ed912422129d70e0a9d33a73453e6cf89b71c8c8a968a27f8d3b  HP.app/Contents/Library/LaunchServices/local.hp.coremonitor.helper
+f13a54394920fef9966af4073700db189941375be3c0fceb6f460116ef923844  HP.app/Contents/Library/SystemExtensions/local.hp.CoreMonitor.camera.systemextension/Contents/MacOS/local.hp.CoreMonitor.camera
+c68fef55dd6ff89d73ba6846483dcb8cf615537f5d685c056aba8d2c813b145b  HP.app/Contents/Info.plist
+d098c95b192f528ec06ccc2c8948b690adbc172b7e4565a3f284231785452e87  HP.app/Contents/Resources/local.hp.coremonitor.helper.plist

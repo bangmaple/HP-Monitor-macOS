@@ -1,4 +1,4 @@
-// perf.swift - CoreMonitor 1.1.0 "Performance" section: live CPU/GPU power state (read-only sysctls by exact name),
+// perf.swift - data side of the Performance page (its views are in control.swift): live CPU/GPU power state (read-only sysctls by exact name),
 // AC / battery profiles and Low Power Mode, written through the privileged helper (local.hp.coremonitor.helper, XPC).
 // Never reads or writes debug.arlhwp.* (kernel panic on this machine); cm_sysctl_* refuse that prefix too.
 import AppKit
@@ -74,6 +74,8 @@ struct PerfProfile: Equatable {
 // MARK: - live state
 
 struct PerfLive {
+    var haveStatus = false           // debug.hphwp.status could be read
+    var hwp = HwpEffect()            // requested against effective EPP
     var hwpfixVersion = 0
     var eppOverride: Int? = nil
     var coreEpps: [Int] = []
@@ -118,6 +120,7 @@ struct PerfLive {
     var prochotNow: Bool { pkgTherm & 4 != 0 || perfLimit & 1 != 0 }
     var powerLimitNow: Bool { perfLimit & 0xC00 != 0 || pkgTherm & 0x400 != 0 }
     var throttleSummary: String {
+        if !haveStatus { return "unavailable" }
         var r: [String] = []
         if prochotNow { r.append("PROCHOT") }
         if thermalNow { r.append("THERMAL") }
@@ -133,6 +136,8 @@ func readPerfLive() -> PerfLive {
     var L = PerfLive()
     L.hwpfixVersion = sysInt("debug.hphwp.version") ?? 0
     if let s = sysStr("debug.hphwp.status") {
+        L.haveStatus = true
+        L.hwp = HwpEffect.parse(s)
         L.eppOverride = tokInt(s, "epp_ovr=")
         L.maxFloor = tokInt(s, "max_floor=")
         if let v = tokHex(s, "MSR_610=") {
@@ -207,7 +212,7 @@ func readPerfLive() -> PerfLive {
         L.gpuClampSuspect = L.gt.act > 0 && L.gt.act <= 200 && L.gt.min >= 800
     }
     L.xcpmLpm = sysInt("machdep.xcpm.lpm_enabled")
-    L.fanStatus = sysStr("debug.hpfan.status", cap: 4096)   // placeholder: appears when the fan kext exists
+    L.fanStatus = sysStr("debug.hpfan.status", cap: 4096)   // SMCHPSensors
     L.onAC = powerSourceIsAC()
     return L
 }
@@ -295,6 +300,12 @@ final class PerfModel: ObservableObject {
     @Published var lastApply = ""
     @Published var message = ""
     @Published var bdTripped = false
+    var drafts: [String: PerfProfile] = [:]      // unsaved edits, kept while other pages are open
+    @Published var result = Outcome.none
+    @Published var undo: (which: String, profile: PerfProfile)? = nil
+    @Published var askBD: (which: String, profile: PerfProfile)? = nil     // waiting for the BD PROCHOT confirmation
+    var assumeHelper = false         // render modes only: draw the enabled state without talking to the helper
+    private var resultGen = 0
     let helper = HelperClient()
     private var psSource: CFRunLoopSource?
 
@@ -312,29 +323,29 @@ final class PerfModel: ObservableObject {
         }
     }
 
-    func refresh(full: Bool) {
+    func refresh(full: Bool, then: (() -> Void)? = nil) {
         var l = readPerfLive()
         let keep = live
         l.lpmNow = keep.lpmNow; l.lpmAC = keep.lpmAC; l.lpmBatt = keep.lpmBatt
         live = l
-        if full {
-            DispatchQueue.global(qos: .utility).async {
-                let lpm = readLPM()
-                DispatchQueue.main.async {
-                    self.live.lpmNow = lpm.now; self.live.lpmAC = lpm.ac; self.live.lpmBatt = lpm.batt
-                }
+        guard full else { then?(); return }
+        DispatchQueue.global(qos: .utility).async {
+            let lpm = readLPM()
+            DispatchQueue.main.async {
+                self.live.lpmNow = lpm.now; self.live.lpmAC = lpm.ac; self.live.lpmBatt = lpm.batt
+                then?()
             }
-            helper.send("get") { [weak self] r in self?.take(r) }
         }
+        if assumeHelper { helperOK = true } else { helper.send("get") { [weak self] r in self?.take(r) } }
     }
 
     private func take(_ r: xpc_object_t?) {
         guard let r = r else {
             helperOK = false
-            message = "Helper not reachable: run install.sh (sudo) to install the privileged helper."
+            message = "The privileged helper is not answering, so nothing can be changed. Run install.sh with sudo to install it."
             return
         }
-        helperOK = true
+        if !helperOK { helperOK = true; message = "" }
         helperVersion = xs(r, "version")
         control = xi(r, "control") == 1
         autoclamp = xi(r, "autoclamp") == 1
@@ -348,6 +359,7 @@ final class PerfModel: ObservableObject {
             return x
         }
         ac = prof("ac"); dc = prof("dc")
+        remember("ac", ac); remember("dc", dc)
         let rc = xi(r, "rc")
         if rc != 0 {
             let note = xs(r, "note")
@@ -355,8 +367,36 @@ final class PerfModel: ObservableObject {
         }
     }
 
+    // MARK: changes. Each one ends in `result`: applied, saved for later, or failed with the reason.
+
+    enum Outcome: Equatable { case none, working(String), ok(String), note(String), failed(String) }
+
+    private func begin(_ t: String) { resultGen += 1; message = ""; result = .working(t) }
+    private func end(_ o: Outcome) {
+        result = o
+        resultGen += 1
+        let g = resultGen
+        if case .failed = o { return }        // failures stay until the next change
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { if g == self.resultGen { self.result = .none } }
+    }
+    /// error text of a reply, nil when the helper accepted the command
+    private func refusal(_ r: xpc_object_t?) -> String? {
+        guard let r else { return "The helper did not answer. Nothing was changed." }
+        let rc = xi(r, "rc")
+        if rc == 0 { return nil }
+        let note = xs(r, "note")
+        return "The helper refused it: \(String(cString: strerror(Int32(rc))))" + (note.isEmpty ? "." : " (\(note)).")
+    }
+    func profile(_ which: String) -> PerfProfile { which == "ac" ? ac : dc }
+
+    /// Preset buttons and Undo go through here: a profile that turns BD PROCHOT off is confirmed first.
+    func request(_ which: String, _ p: PerfProfile) {
+        if p.bdprochot == 0 && profile(which).bdprochot != 0 { askBD = (which, p) } else { save(which, p) }
+    }
+
     func save(_ which: String, _ p: PerfProfile) {
-        message = ""
+        let name = which == "ac" ? "AC" : "Battery", before = profile(which)
+        begin("Saving the \(name) profile")
         helper.send("set_profile", { m in
             xpc_dictionary_set_string(m, "which", which)
             xpc_dictionary_set_string(m, "preset", p.preset)
@@ -368,348 +408,106 @@ final class PerfModel: ObservableObject {
             xpc_dictionary_set_int64(m, "turbo", Int64(p.turbo))
             xpc_dictionary_set_int64(m, "gpu_min", Int64(p.gpuMin))
             xpc_dictionary_set_int64(m, "bdprochot", Int64(p.bdprochot))
-        }) { [weak self] r in self?.take(r); self?.refresh(full: false) }
+        }) { [weak self] r in
+            guard let self else { return }
+            let bad = self.refusal(r)
+            self.take(r)
+            if let bad { self.end(.failed(bad)); self.refresh(full: false); return }
+            if before != p { self.undo = (which, before) }
+            if (which == "ac") != self.live.onAC {
+                self.end(.ok("\(name) profile saved. It applies when you \(which == "ac" ? "plug in" : "unplug")."))
+            } else if !self.control {
+                self.end(.note("\(name) profile saved, but not applied: Auto profile is off."))
+            } else {
+                // read the hardware back instead of trusting the reply
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                    self.refresh(full: false)
+                    self.end(Self.check(p, self.live, name: name))
+                }
+            }
+        }
     }
-    func setControl(_ on: Bool) {
-        helper.send("set_control", { xpc_dictionary_set_int64($0, "on", on ? 1 : 0) }) { [weak self] r in self?.take(r) }
+    /// compares what was asked for with what the drivers report now
+    static func check(_ p: PerfProfile, _ L: PerfLive, name: String) -> Outcome {
+        guard L.haveStatus else { return .note("\(name) profile saved. The result cannot be checked: ThinkBookHWPFix does not report its state.") }
+        var bad: [String] = [], later: [String] = []
+        if let e = L.eppOverride, e != p.epp { bad.append("EPP request is \(e), not \(p.epp)") }
+        if L.effectivePl1 != p.pl1 { bad.append("PL1 is \(L.effectivePl1) W, not \(p.pl1) W") }
+        if L.effectivePl2 != p.pl2 { bad.append("PL2 is \(L.effectivePl2) W, not \(p.pl2) W") }
+        if p.pl3 > 0, L.haveTS, !(L.pl3En && L.pl3W == p.pl3) { bad.append("PL3 is \(L.pl3En ? "\(L.pl3W) W" : "off")") }
+        if p.pl4 > 0, name == "AC", L.pl4W != p.pl4 { bad.append("PL4 is \(L.pl4W) W, not \(p.pl4) W") }
+        if let b = L.bdProchot, b != p.bdprochot { bad.append("BD PROCHOT is \(b == 1 ? "still on" : "still off")") }
+        if p.gpuMin > 0, L.gt.ok {
+            let want = min(max(p.gpuMin, L.gt.rpn), L.gt.max)
+            if L.gt.min != want { L.gt.min > want ? later.append("The GPU minimum drops to \(want) MHz in a few seconds.") : bad.append("GPU minimum is \(L.gt.min) MHz, not \(want) MHz") }
+        }
+        if L.hwp.eppInEffect == false { later.append("The CPU does not follow the EPP request; it uses \(L.hwp.effectiveText).") }
+        if !bad.isEmpty { return .failed("\(name) profile saved, but not everything applied: " + bad.joined(separator: "; ") + ".") }
+        return later.isEmpty ? .ok("\(name) profile applied.") : .note("\(name) profile applied. " + later.joined(separator: " "))
     }
-    func setAutoclamp(_ on: Bool) {
-        helper.send("set_autoclamp", { xpc_dictionary_set_int64($0, "on", on ? 1 : 0) }) { [weak self] r in self?.take(r) }
+    private func toggle(_ cmd: String, _ on: Bool, _ what: String, _ read: @escaping (PerfModel) -> Bool) {
+        begin("Changing \(what)")
+        helper.send(cmd, { xpc_dictionary_set_int64($0, "on", on ? 1 : 0) }) { [weak self] r in
+            guard let self else { return }
+            let bad = self.refusal(r)
+            self.take(r); self.refresh(full: false)
+            self.end(bad.map { .failed($0) } ?? (read(self) == on ? .ok("\(what) is \(on ? "on" : "off").") : .failed("\(what) did not change.")))
+        }
     }
-    func applyNow() { helper.send("apply_now") { [weak self] r in self?.take(r); self?.refresh(full: false) } }
+    func setControl(_ on: Bool) { toggle("set_control", on, "Auto profile") { $0.control } }
+    func setAutoclamp(_ on: Bool) { toggle("set_autoclamp", on, "GPU clamp fix") { $0.autoclamp } }
+    func applyNow() {
+        begin("Applying the profile")
+        helper.send("apply_now") { [weak self] r in
+            guard let self else { return }
+            let bad = self.refusal(r)
+            self.take(r)
+            if let bad { self.end(.failed(bad)); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                self.refresh(full: false)
+                self.end(Self.check(self.activeProfile, self.live, name: self.live.onAC ? "AC" : "Battery"))
+            }
+        }
+    }
     func clearClamp() {
-        message = "Clearing GPU clamp (HPECWake replay 2 + 3)..."
+        begin("Clearing the GPU clamp (HPECWake replay 2, then 3)")
         helper.send("clear_gpu_clamp") { [weak self] r in
-            self?.take(r)
-            if let r = r, xi(r, "rc") == 0 { self?.message = xs(r, "note") }
-            self?.refresh(full: false)
+            guard let self else { return }
+            let bad = self.refusal(r), note = r.map { xs($0, "note") } ?? ""
+            self.take(r); self.refresh(full: false)
+            self.end(bad.map { .failed($0) } ?? .ok("GPU clamp cleared (\(note))."))
         }
     }
     /// explicit user action only - never called automatically (user rule: no Low Power Mode on unplug)
     func setLPM(scope: String, on: Bool) {
+        let what = "Low Power Mode on \(scope == "ac" ? "AC" : "battery")"
+        begin("Changing \(what)")
         helper.send("set_lpm", { m in
             xpc_dictionary_set_string(m, "scope", scope)
             xpc_dictionary_set_int64(m, "value", on ? 1 : 0)
-        }) { [weak self] r in self?.take(r); self?.refresh(full: true) }
+        }) { [weak self] r in
+            guard let self else { return }
+            let bad = self.refusal(r)
+            self.take(r)
+            self.refresh(full: true) {
+                let now = scope == "ac" ? self.live.lpmAC : self.live.lpmBatt
+                self.end(bad.map { .failed($0) } ?? (now == (on ? 1 : 0) ? .ok("\(what) is \(on ? "on" : "off").") : .failed("\(what) did not change.")))
+            }
+        }
+    }
+
+    // The last custom profile of each source, so the Custom button can bring it back after trying a preset.
+    private func remember(_ which: String, _ p: PerfProfile) {
+        guard p.preset == "custom" else { return }
+        UserDefaults.standard.set([p.epp, p.pl1, p.pl2, p.pl3, p.pl4, p.turbo, p.gpuMin, p.bdprochot], forKey: "lastCustom.\(which)")
+    }
+    func lastCustom(_ which: String) -> PerfProfile? {
+        guard let a = UserDefaults.standard.array(forKey: "lastCustom.\(which)") as? [Int], a.count == 8 else { return nil }
+        return PerfProfile(preset: "custom", epp: a[0], pl1: a[1], pl2: a[2], pl3: a[3], pl4: a[4], turbo: a[5], gpuMin: a[6], bdprochot: a[7])
     }
 
     var activeProfile: PerfProfile { live.onAC ? ac : dc }
-    var summary: String {
-        let L = live
-        var s = helperOK ? "\(activeProfile.presetTitle) (\(L.onAC ? "AC" : "battery"))" : "helper not installed"
-        if !control && helperOK { s = "control off (xegfx-hp-tune)" }
-        s += " · EPP \(L.eppOverride.map { $0 < 0 ? "XCPM" : String($0) } ?? "n/a")"
-        s += " · PL1 \(L.effectivePl1) W"
-        if L.gt.ok { s += " · GPU ≥\(L.gt.min)" }
-        s += " · LPM \(L.lpmNow.map { $0 == 1 ? "ON" : "off" } ?? "?")"
-        return s
-    }
 }
 
 let gPerf = PerfModel()
 var gOpenPerf: () -> Void = {}
-
-// MARK: - views
-
-struct PerfSection<Content: View>: View {
-    let title: String
-    @ViewBuilder var content: Content
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.system(size: 12, weight: .semibold))
-            content
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
-    }
-}
-
-struct KV: View {
-    let k: String; let v: String; var warn = false
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(k).foregroundColor(.secondary).frame(width: 150, alignment: .leading)
-            Text(v).foregroundColor(warn ? .red : .primary).textSelection(.enabled)
-            Spacer(minLength: 0)
-        }
-        .font(.system(size: 11).monospacedDigit())
-    }
-}
-
-struct ProfileEditor: View {
-    @ObservedObject var model: PerfModel
-    let which: String           // "ac" | "dc"
-    @State var p: PerfProfile
-    @State private var confirmBD = false
-    @State private var dirty = false
-
-    var gpuMax: Int { model.live.gt.max > 0 ? model.live.gt.max : 2250 }
-    var gpuMinHW: Int { model.live.gt.rpn > 0 ? model.live.gt.rpn : 100 }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("Preset")
-                Picker("", selection: Binding(get: { p.preset }, set: { name in
-                    if name == "custom" { p.preset = "custom" } else { p = PerfProfile.preset(name, gpuMax: gpuMax, gpuMinHW: gpuMinHW) }
-                    dirty = true
-                })) {
-                    Text("Max Performance").tag("max")
-                    Text("Balanced").tag("balanced")
-                    Text("Battery Saver").tag("saver")
-                    Text("Custom").tag("custom")
-                }
-                .labelsHidden().pickerStyle(.segmented)
-            }
-            Divider()
-            HStack {
-                Toggle("CPU EPP", isOn: Binding(get: { p.epp >= 0 }, set: { p.epp = $0 ? 0 : -1; custom() }))
-                    .toggleStyle(.checkbox).frame(width: 90, alignment: .leading)
-                if p.epp >= 0 {
-                    Slider(value: Binding(get: { Double(p.epp) }, set: { p.epp = Int($0); custom() }), in: 0...255, step: 1)
-                    Text(verbatim: "\(p.epp) \(eppName(p.epp))").monospacedDigit().frame(width: 120, alignment: .leading)
-                } else {
-                    Text("XCPM / CPUFriend default (0x30)").foregroundColor(.secondary)
-                    Spacer()
-                }
-            }
-            Text("EPP applies to all 16 cores (ThinkBookHWPFix epp_override is global; 0 = performance, 255 = power save).")
-                .font(.system(size: 10)).foregroundColor(.secondary)
-            HStack(spacing: 14) {
-                numField("PL1 W", $p.pl1, 5...1024)
-                numField("PL2 W", $p.pl2, 5...1024)
-                Text("1024 = unlimited").font(.system(size: 10)).foregroundColor(.secondary)
-            }
-            HStack(spacing: 14) {
-                optField("PL3 W", $p.pl3, 40...200, offTitle: "disabled", allowZero: true)
-                if which == "ac" {
-                    optField("PL4 W", $p.pl4, 40...127, offTitle: nil, allowZero: false)
-                } else {
-                    Text(verbatim: "PL4 on battery: dc_pl4 (\(model.live.dcPl4Target > 0 ? "\(model.live.dcPl4Target) W, battery-current budget" : "off"))")
-                        .font(.system(size: 10)).foregroundColor(.secondary)
-                }
-            }
-            Toggle("Full turbo range on every core (HWP max = highest, drops XCPM per-core caps)",
-                   isOn: Binding(get: { p.turbo == 1 }, set: { p.turbo = $0 ? 1 : 0; custom() }))
-                .toggleStyle(.checkbox)
-            HStack {
-                Toggle("GPU min", isOn: Binding(get: { p.gpuMin > 0 }, set: { p.gpuMin = $0 ? min(1800, gpuMax) : 0; custom() }))
-                    .toggleStyle(.checkbox).frame(width: 90, alignment: .leading)
-                if p.gpuMin > 0 {
-                    Slider(value: Binding(get: { Double(min(max(p.gpuMin, gpuMinHW), gpuMax)) },
-                                          set: { p.gpuMin = Int($0 / 50) * 50; custom() }),
-                           in: Double(gpuMinHW)...Double(max(gpuMax, gpuMinHW + 50)), step: 50)
-                    Text(verbatim: "\(p.gpuMin) MHz").monospacedDigit().frame(width: 80, alignment: .leading)
-                } else {
-                    Text("leave as is").foregroundColor(.secondary); Spacer()
-                }
-            }
-            Text(verbatim: "GPU max = hardware max \(gpuMax) MHz (RP0); XeGfx exposes no max-frequency knob, SLPC boosts up to it.")
-                .font(.system(size: 10)).foregroundColor(.secondary)
-            Toggle("Disable BD PROCHOT (ignore external PROCHOT from EC/VR) - expert", isOn: Binding(
-                get: { p.bdprochot == 0 },
-                set: { on in if on { confirmBD = true } else { p.bdprochot = 1; custom() } }))
-                .toggleStyle(.checkbox)
-                .disabled(model.live.hwpfixVersion < 120)
-            if model.live.hwpfixVersion < 120 {
-                Text(verbatim: "PL3 / PL4 / BD PROCHOT need ThinkBookHWPFix 1.2.0 (staged in this kit); with \(model.live.hwpfixVersion) they are skipped.")
-                    .font(.system(size: 10)).foregroundColor(.orange)
-            }
-            HStack {
-                Button("Save \(which == "ac" ? "AC" : "battery") profile") { model.save(which, p); dirty = false }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!model.helperOK)
-                Button("Revert") { p = which == "ac" ? model.ac : model.dc; dirty = false }.disabled(!dirty)
-                if dirty { Text("unsaved").foregroundColor(.orange).font(.system(size: 10)) }
-            }
-        }
-        .font(.system(size: 11))
-        .onReceive(model.$ac) { if which == "ac" && !dirty { p = $0 } }
-        .onReceive(model.$dc) { if which == "dc" && !dirty { p = $0 } }
-        .alert("Disable BD PROCHOT?", isPresented: $confirmBD) {
-            Button("Disable (I understand)", role: .destructive) { p.bdprochot = 0; custom() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(verbatim: "The CPU will ignore PROCHOT requests from the embedded controller and the voltage regulator, e.g. battery or VR over-current protection. The CPU's own TjMax thermal throttling and critical-temperature shutdown still work. On battery this can cause sudden shutdowns. It is re-enabled automatically at \(model.live.bdLimit) °C, when the helper stops, and when you hand control back.")
-        }
-    }
-
-    func custom() { dirty = true; if p.preset != "custom" { p.preset = "custom" } }
-    func eppName(_ v: Int) -> String {
-        switch v { case 0..<32: return "performance"; case 32..<112: return "balance perf"; case 112..<160: return "balanced"
-        case 160..<224: return "balance power"; default: return "power save" }
-    }
-    func numField(_ t: String, _ b: Binding<Int>, _ r: ClosedRange<Int>) -> some View {
-        HStack(spacing: 4) {
-            Text(t)
-            TextField("", value: Binding(get: { b.wrappedValue }, set: { b.wrappedValue = min(max($0, r.lowerBound), r.upperBound); custom() }),
-                      format: .number.grouping(.never))
-                .frame(width: 54).textFieldStyle(.roundedBorder)
-        }
-    }
-    func optField(_ t: String, _ b: Binding<Int>, _ r: ClosedRange<Int>, offTitle: String?, allowZero: Bool) -> some View {
-        HStack(spacing: 4) {
-            Text(t)
-            Picker("", selection: Binding(get: { b.wrappedValue < 0 ? -1 : (b.wrappedValue == 0 ? 0 : 1) }, set: { m in
-                b.wrappedValue = m < 0 ? -1 : (m == 0 ? 0 : r.lowerBound + (r.upperBound - r.lowerBound) / 2); custom()
-            })) {
-                Text("untouched").tag(-1)
-                if allowZero, let o = offTitle { Text(o).tag(0) }
-                Text("set").tag(1)
-            }
-            .labelsHidden().frame(width: 100)
-            if b.wrappedValue > 0 {
-                TextField("", value: Binding(get: { b.wrappedValue }, set: { b.wrappedValue = min(max($0, r.lowerBound), r.upperBound); custom() }),
-                          format: .number.grouping(.never))
-                    .frame(width: 48).textFieldStyle(.roundedBorder)
-            }
-        }
-    }
-}
-
-struct PerfView: View {
-    @ObservedObject var model: PerfModel
-    @State private var tab = "ac"
-
-    var body: some View {
-        let L = model.live
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Performance").font(.title3.bold())
-                    Spacer()
-                    Text(model.helperOK ? "helper \(model.helperVersion) connected" : "helper not installed")
-                        .font(.system(size: 11)).foregroundColor(model.helperOK ? .green : .red)
-                }
-                if !model.message.isEmpty {
-                    Text(model.message).font(.system(size: 11)).foregroundColor(.orange).fixedSize(horizontal: false, vertical: true)
-                }
-                PerfSection(title: "Status now (\(L.onAC ? "AC power" : "battery"))") {
-                    KV(k: "Throttling now", v: L.throttleSummary, warn: L.prochotNow || L.thermalNow)
-                    KV(k: "Package temperature", v: L.pkgTempC.map { "\($0) °C (TjMax \(L.tjmax) °C)" } ?? "n/a", warn: (L.pkgTempC ?? 0) >= 95)
-                    KV(k: "Limit reasons (64F)", v: L.limitText(L.perfLimit, log: false))
-                    KV(k: "  since boot (log)", v: L.limitText(L.perfLimit, log: true))
-                    KV(k: "Pkg therm (1B1)", v: String(format: "0x%llx%@%@%@%@", L.pkgTherm,
-                        L.pkgTherm & 1 != 0 ? " THERMAL" : "", L.pkgTherm & 4 != 0 ? " PROCHOT" : "",
-                        L.pkgTherm & 8 != 0 ? " prochot-log" : "", L.pkgTherm & 0x800 != 0 ? " PL-log" : ""))
-                    if let c = L.coreTherm {
-                        KV(k: "Core therm (19C)", v: String(format: "0x%llx%@%@", c, c & 1 != 0 ? " THERMAL" : "", c & 4 != 0 ? " PROCHOT" : ""))
-                    }
-                    KV(k: "BD PROCHOT (1FC.0)", v: L.bdProchot.map { $0 == 1 ? "enabled" : "DISABLED" } ?? "n/a", warn: L.bdProchot == 0)
-                    if model.bdTripped || L.bdTrips > 0 {
-                        KV(k: "  temperature guard", v: "re-enabled BD PROCHOT \(L.bdTrips)x (≥ \(L.bdLimit) °C)", warn: true)
-                    }
-                    Divider()
-                    KV(k: "EPP override", v: L.eppOverride.map { $0 < 0 ? "-1 (XCPM)" : "\($0)" } ?? "n/a (HWPFix missing)")
-                    KV(k: "EPP per core (cached)", v: L.coreEpps.isEmpty ? "n/a" : L.coreEpps.map { String(format: "0x%02x", $0) }.joined(separator: " "))
-                    KV(k: "Full turbo range", v: L.maxFloor.map { $0 == 1 ? "on (max_floor=1)" : "off (XCPM caps)" } ?? "n/a")
-                    KV(k: "PL1 MSR / MMIO", v: "\(L.msrPl1En ? "\(L.msrPl1) W" : "off") / \(L.mmioPl1En ? "\(L.mmioPl1) W" : "off")  tau \(L.mmioTauMs / 1000) s  -> \(L.effectivePl1) W")
-                    KV(k: "PL2 MSR / MMIO", v: "\(L.msrPl2En ? "\(L.msrPl2) W" : "off (not writable here)") / \(L.mmioPl2En ? "\(L.mmioPl2) W" : "off")  -> \(L.effectivePl2) W")
-                    KV(k: "PL locks", v: "MSR 0x610 \(L.msrLock ? "LOCKED" : "unlocked"), MMIO 0x59A0 \(L.mmioLock ? "LOCKED" : "unlocked")")
-                    KV(k: "PL3 (615)", v: L.haveTS ? (L.pl3En ? "\(L.pl3W) W" : "disabled") + (L.pl3Lock ? " LOCKED" : "") : "n/a (needs HWPFix 1.2.0)")
-                    KV(k: "PL4 (601)", v: "\(L.pl4W) W\(L.pl4Lock ? " LOCKED" : "") (EDP/VR peak; not raised above the firmware's 127 W)")
-                    KV(k: "PSys PL (65C)", v: L.psysEn ? "\(L.psysPl1) W (EC/charger; not changed by CoreMonitor)" : "off")
-                    Divider()
-                    if L.gt.ok {
-                        KV(k: "GPU act / req", v: "\(L.gt.act) / \(L.gt.req) MHz (SLPC \(L.gt.slpc))")
-                        KV(k: "GPU min / max / RPn", v: "\(L.gt.min) / \(L.gt.max) / \(L.gt.rpn) MHz")
-                        KV(k: "GPU 100 MHz clamp", v: L.gpuClampSuspect ? "SUSPECTED (act \(L.gt.act) MHz)" : "no", warn: L.gpuClampSuspect)
-                    } else {
-                        KV(k: "GPU", v: "XeGfx not loaded")
-                    }
-                    KV(k: "Low Power Mode", v: "now \(onoff(L.lpmNow)) · AC \(onoff(L.lpmAC)) · battery \(onoff(L.lpmBatt)) · XCPM lpm \(L.xcpmLpm.map(String.init) ?? "?")")
-                    Text(verbatim: "Hardware thermal protection (TjMax \(L.tjmax) °C thermal throttling, PROCHOT from the CPU itself, critical-temperature shutdown) cannot be disabled and CoreMonitor does not try: when it engages, clocks drop whatever the profile says. 'No throttle' here means no software/firmware power caps (EPP, PL1/PL2, XCPM caps, GPU floor).")
-                        .font(.system(size: 10)).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-                PerfSection(title: "Control") {
-                    Toggle("CoreMonitor controls CPU/GPU (off = xegfx-hp-tune.sh profile)", isOn: Binding(
-                        get: { model.control }, set: { model.setControl($0) }))
-                        .toggleStyle(.checkbox).disabled(!model.helperOK)
-                    Toggle("Clear the GPU 100 MHz clamp automatically (HPECWake replay)", isOn: Binding(
-                        get: { model.autoclamp }, set: { model.setAutoclamp($0) }))
-                        .toggleStyle(.checkbox).disabled(!model.helperOK)
-                    HStack {
-                        Button("Apply now") { model.applyNow() }.disabled(!model.helperOK || !model.control)
-                        Button("Clear GPU clamp now") { model.clearClamp() }.disabled(!model.helperOK)
-                    }
-                    if !model.lastApply.isEmpty {
-                        Text("Last: " + model.lastApply).font(.system(size: 10)).foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    }
-                }
-                .font(.system(size: 11))
-                PerfSection(title: "Profiles (applied automatically on plug/unplug and after wake)") {
-                    Picker("", selection: $tab) {
-                        Text(verbatim: "AC power\(L.onAC ? " (active)" : "")").tag("ac")
-                        Text(verbatim: "Battery\(!L.onAC ? " (active)" : "")").tag("dc")
-                    }
-                    .labelsHidden().pickerStyle(.segmented)
-                    if tab == "ac" { ProfileEditor(model: model, which: "ac", p: model.ac).id("ac") }
-                    else { ProfileEditor(model: model, which: "dc", p: model.dc).id("dc") }
-                }
-                PerfSection(title: "Low Power Mode (macOS)") {
-                    Text("Off by default on AC and battery. CoreMonitor never turns it on by itself (not on unplug, not in any preset); only these switches change it.")
-                        .font(.system(size: 10)).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 20) {
-                        Toggle("On AC", isOn: Binding(get: { L.lpmAC == 1 }, set: { model.setLPM(scope: "ac", on: $0) }))
-                        Toggle("On battery", isOn: Binding(get: { L.lpmBatt == 1 }, set: { model.setLPM(scope: "battery", on: $0) }))
-                    }
-                    .toggleStyle(.switch).disabled(!model.helperOK)
-                }
-                .font(.system(size: 11))
-                if let f = L.fanStatus {
-                    PerfSection(title: "Fan (debug.hpfan)") {
-                        Text(f).font(.system(size: 10).monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            .padding(14)
-        }
-        .frame(minWidth: 560, idealWidth: 580, minHeight: 500, idealHeight: 820)
-    }
-    func onoff(_ v: Int?) -> String { v.map { $0 == 1 ? "ON" : "off" } ?? "?" }
-}
-
-// MARK: - window
-
-final class PerfWindowController: NSObject, NSWindowDelegate {
-    let model: PerfModel
-    var window: NSWindow?
-    var timer: DispatchSourceTimer?
-    var ticks = 0
-    init(model: PerfModel) { self.model = model }
-
-    func show() {
-        if window == nil {
-            let host = NSHostingController(rootView: PerfView(model: model))
-            let w = NSWindow(contentViewController: host)
-            w.title = "CoreMonitor - Performance"
-            w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            w.setContentSize(NSSize(width: 580, height: 820))
-            w.isReleasedWhenClosed = false
-            w.delegate = self
-            window = w
-        }
-        model.refresh(full: true)
-        NSApp.activate(ignoringOtherApps: true)
-        window?.center()
-        window?.makeKeyAndOrderFront(nil)
-        startTimer()
-    }
-    func startTimer() {
-        guard timer == nil else { return }
-        let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now() + 2, repeating: 2.0, leeway: .milliseconds(300))
-        t.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            self.ticks += 1
-            self.model.refresh(full: self.ticks % 5 == 0)   // pmset + helper every 10 s, sysctls every 2 s
-        }
-        t.resume()
-        timer = t
-    }
-    func windowWillClose(_ notification: Notification) {
-        timer?.cancel(); timer = nil
-    }
-}

@@ -1,127 +1,7 @@
-// CoreMonitor - menu-bar per-core utilization / frequency monitor for the HP ProBook 4 G1i hackintosh
-// (Core Ultra 7 255H: 6 P + 8 E + 2 LP-E). Read-only: host_processor_info, IOReport pmtelemetry_cpu,
-// VirtualSMC keys through AppleSMC, and (once, at start) debug.hphwp.status for the core-type map.
-// 1.1.0: Performance section (perf.swift): live power/thermal state from exact-name sysctls, AC/battery profiles and
-// Low Power Mode written through the privileged helper (XPC, local.hp.coremonitor.helper). Never debug.arlhwp.*.
+// main.swift - app delegate, menu-bar item, sampling schedule and the command-line modes.
 import AppKit
 import SwiftUI
 import ServiceManagement
-
-// MARK: - data
-
-let kClusterNames = ["P-cores", "E-cores", "LP E-cores", "Other"]
-let kClusterArch  = ["Lion Cove", "Skymont, compute tile", "Crestmont, SoC tile", ""]
-let kClusterShort = ["P", "E", "LP", "?"]
-let kPopoverWidth: CGFloat = 380     // popover content width incl. padding
-let kPad: CGFloat = 16               // left/right padding
-
-struct CoreInfo: Identifiable {
-    let id: Int
-    let type: Int
-    let util: Double      // % (scheduler ticks)
-    let c0: Double        // % C0 residency (hardware)
-    let mhz: Double?      // effective MHz while active
-}
-
-struct ClusterInfo: Identifiable {
-    let id: Int           // type
-    let cores: [CoreInfo]
-    let util: Double
-    let avgMHz: Double?   // activity-weighted (sum ACNT / sum MCNT)
-    let maxMHz: Double?   // max over cores >= 2 % C0
-}
-
-struct Snapshot {
-    var cores: [CoreInfo] = []
-    var clusters: [ClusterInfo] = []
-    var totalUtil: Double = 0
-    var haveFreq = false
-    var pkgW: Double? = nil, coresW: Double? = nil, gtW: Double? = nil
-    var tempPkg: Double? = nil, tempCoreMax: Double? = nil
-    var limits = ""
-    var typeSource = ""
-    var date = Date()
-}
-
-private func tupleArray<T>(_ t: inout T, count: Int) -> [Double] {
-    withUnsafeBytes(of: &t) { raw in Array(raw.bindMemory(to: Double.self).prefix(count)) }
-}
-
-final class Sampler {
-    private(set) var types: [Int] = []
-    private(set) var typeSource = ""
-    private let smcOK: Bool
-
-    init() {
-        let n = Int(cm_init())
-        var t = [Int32](repeating: Int32(CM_UNKNOWN), count: Int(CM_MAXCPU))
-        var src = [CChar](repeating: 0, count: 160)
-        let m = Int(cm_core_types(&t, Int32(CM_MAXCPU), &src, Int32(src.count)))
-        types = t.prefix(max(n, m)).map { Int($0) }
-        typeSource = String(cString: src)
-        smcOK = cm_smc_open() == 0
-        var s = cm_sample()
-        _ = cm_sample_now(&s)   // prime
-    }
-
-    private func smc(_ k: String) -> Double? {
-        guard smcOK else { return nil }
-        let v = cm_smc_read(k)
-        return v > -999 ? v : nil
-    }
-
-    func sample() -> Snapshot {
-        var s = cm_sample()
-        _ = cm_sample_now(&s)
-        let n = Int(s.ncpu)
-        let util = tupleArray(&s.util, count: n)
-        let mhz = tupleArray(&s.mhz, count: n)
-        let c0 = tupleArray(&s.c0, count: n)
-        let haveFreq = s.haveFreq != 0
-        var snap = Snapshot()
-        snap.haveFreq = haveFreq
-        snap.typeSource = typeSource
-        for i in 0..<n {
-            let ty = i < types.count ? types[i] : Int(CM_UNKNOWN)
-            snap.cores.append(CoreInfo(id: i, type: ty, util: util[i], c0: c0[i],
-                                       mhz: haveFreq && mhz[i] > 0 ? mhz[i] : nil))
-        }
-        snap.totalUtil = n > 0 ? util.reduce(0, +) / Double(n) : 0
-        for ty in 0..<4 {
-            let cs = snap.cores.filter { $0.type == ty }
-            if cs.isEmpty { continue }
-            let u = cs.map(\.util).reduce(0, +) / Double(cs.count)
-            var avg: Double? = nil, mx: Double? = nil
-            if haveFreq {
-                let w = cs.reduce(0.0) { $0 + $1.c0 }
-                let fw = cs.reduce(0.0) { $0 + ($1.mhz ?? 0) * $1.c0 }
-                if w > 0.05 { avg = fw / w }
-                let busy = cs.filter { $0.c0 >= 2 }.compactMap(\.mhz)
-                mx = busy.max()
-            }
-            snap.clusters.append(ClusterInfo(id: ty, cores: cs, util: u, avgMHz: avg, maxMHz: mx))
-        }
-        if s.havePower != 0 {
-            snap.pkgW = s.pkgW; snap.coresW = s.coresW; snap.gtW = s.gtW
-        } else {
-            snap.pkgW = smc("PCPT"); snap.coresW = smc("PCPC"); snap.gtW = smc("PCPG")
-        }
-        snap.tempPkg = smc("TC0P")
-        var hot: Double? = nil
-        for i in 1...16 {
-            if let v = smc(String(format: "TC%XC", i)), v > 0, v < 130 { hot = max(hot ?? v, v) }
-        }
-        snap.tempCoreMax = hot
-        snap.limits = withUnsafeBytes(of: &s.limits) { raw in
-            String(cString: raw.bindMemory(to: CChar.self).baseAddress!)
-        }
-        return snap
-    }
-}
-
-func fmtMHz(_ v: Double?) -> String { v.map { String(format: "%.0f MHz", $0) } ?? "n/a" }
-func fmtW(_ v: Double?) -> String { v.map { String(format: "%.1f W", $0) } ?? "n/a" }
-func fmtC(_ v: Double?) -> String { v.map { String(format: "%.0f °C", $0) } ?? "n/a" }
 
 // MARK: - --dump
 
@@ -145,176 +25,6 @@ func dump() {
     print("limits active: \(s.limits.isEmpty ? "-" : s.limits)")
 }
 
-// MARK: - UI
-
-final class Model: ObservableObject {
-    @Published var snap = Snapshot()
-    @Published var titleMode: Int = UserDefaults.standard.integer(forKey: "titleMode") {
-        didSet { UserDefaults.standard.set(titleMode, forKey: "titleMode"); onTitleMode?() }
-    }
-    @Published var loginEnabled = SMAppService.mainApp.status == .enabled
-    @Published var loginMessage = ""
-    @Published var listMaxHeight: CGFloat? = nil   // set only when the screen is too short: core list scrolls
-    var onTitleMode: (() -> Void)?
-
-    func setLogin(_ on: Bool) {
-        do {
-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-            loginMessage = ""
-        } catch {
-            loginMessage = "Login item: \(error.localizedDescription)"
-        }
-        let st = SMAppService.mainApp.status
-        loginEnabled = st == .enabled
-        if st == .requiresApproval { loginMessage = "Approve in System Settings > General > Login Items" }
-    }
-}
-
-func clusterColor(_ t: Int) -> Color {
-    switch t {
-    case 0: return .orange
-    case 1: return .blue
-    case 2: return .teal
-    default: return .gray
-    }
-}
-
-struct Bar: View {
-    let value: Double; let color: Color
-    var body: some View {
-        GeometryReader { g in
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 2).fill(Color.primary.opacity(0.10))
-                RoundedRectangle(cornerRadius: 2).fill(color)
-                    .frame(width: max(0, min(1, value / 100)) * g.size.width)
-            }
-        }
-        .frame(height: 7)
-    }
-}
-
-extension Text {
-    func fit() -> some View { self.lineLimit(1).minimumScaleFactor(0.75) }
-}
-
-struct PopoverView: View {
-    @ObservedObject var model: Model
-    @ObservedObject var perf: PerfModel = gPerf
-    var body: some View {
-        let s = model.snap
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("CPU").font(.headline)
-                Spacer()
-                Text(String(format: "%.0f%%", s.totalUtil)).font(.headline.monospacedDigit())
-            }
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 2) {
-                ForEach(s.clusters) { c in
-                    GridRow {
-                        Text(kClusterNames[c.id]).foregroundColor(clusterColor(c.id)).fit()
-                        Text(String(format: "%.0f%%", c.util)).monospacedDigit().fit()
-                        Text("avg " + fmtMHz(c.avgMHz)).monospacedDigit().fit()
-                        Text("max " + fmtMHz(c.maxMHz)).monospacedDigit().foregroundColor(.secondary).fit()
-                    }
-                }
-                GridRow {
-                    Text("Power").fit()
-                    Text("pkg " + fmtW(s.pkgW)).monospacedDigit().fit()
-                    Text("cores " + fmtW(s.coresW)).monospacedDigit().fit()
-                    Text("GPU " + fmtW(s.gtW)).monospacedDigit().foregroundColor(.secondary).fit()
-                }
-                GridRow {
-                    Text("Temp").fit()
-                    Text(fmtC(s.tempPkg)).monospacedDigit().fit()
-                    Text("core max " + fmtC(s.tempCoreMax)).monospacedDigit().fit()
-                    Text("")
-                }
-            }
-            .font(.system(size: 11))
-            if !s.limits.isEmpty {
-                Text("Limits: " + s.limits).font(.system(size: 10)).foregroundColor(.secondary)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-            }
-            Divider()
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("Perf").font(.system(size: 11, weight: .semibold))
-                Text(perf.summary).font(.system(size: 10)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-                Button("Open HP…") { gOpenDashboard() }.controlSize(.small)
-                Button("Camera…") { gOpenCamera() }.controlSize(.small)
-                Button("Performance…") { gOpenPerf() }.controlSize(.small)
-            }
-            Text("Throttle: " + perf.live.throttleSummary + (perf.live.pkgTempC.map { " · pkg DTS \($0) °C" } ?? ""))
-                .font(.system(size: 10))
-                .foregroundColor(perf.live.prochotNow || perf.live.thermalNow ? .red : .secondary)
-            Divider()
-            if let h = model.listMaxHeight {
-                ScrollView(.vertical) { coreList(s) }.frame(height: h)
-            } else {
-                coreList(s)
-            }
-            if !s.haveFreq {
-                Text("Per-core frequency unavailable (IOReport pmtelemetry_cpu not found).")
-                    .font(.system(size: 10)).foregroundColor(.secondary)
-            }
-            Divider()
-            HStack {
-                Picker("Menu bar", selection: $model.titleMode) {
-                    Text("Bars + %").tag(0)
-                    Text("Bars").tag(1)
-                    Text("%").tag(2)
-                    Text("P/E GHz").tag(3)
-                }
-                .pickerStyle(.menu).fixedSize()
-                Spacer()
-                Toggle("Launch at login", isOn: Binding(get: { model.loginEnabled },
-                                                       set: { model.setLogin($0) }))
-                    .toggleStyle(.checkbox)
-            }
-            .font(.system(size: 11))
-            if !model.loginMessage.isEmpty {
-                Text(model.loginMessage).font(.system(size: 10)).foregroundColor(.secondary)
-            }
-            HStack {
-                Text("Freq = effective MHz while active (APERF/MPERF). Grey = core mostly idle.")
-                    .font(.system(size: 9)).foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                Button("Quit") { NSApp.terminate(nil) }
-            }
-        }
-        // 1.0.2: content is clamped to the inner width and pinned leading, so nothing can overflow and get centred
-        // past the left edge (1.0/1.0.1 let a too-wide row widen the VStack, which SwiftUI centred in 360 pt).
-        .frame(width: kPopoverWidth - 2 * kPad, alignment: .leading)
-        .padding(.horizontal, kPad)
-        .padding(.vertical, 12)
-        .frame(width: kPopoverWidth, alignment: .topLeading)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    @ViewBuilder func coreList(_ s: Snapshot) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(s.clusters) { c in
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("\(kClusterNames[c.id]) (\(kClusterArch[c.id])) · \(c.cores.count)")
-                        .font(.system(size: 11, weight: .semibold)).foregroundColor(clusterColor(c.id))
-                    ForEach(c.cores) { k in
-                        HStack(spacing: 6) {
-                            Text("CPU \(k.id)").lineLimit(1).frame(width: 50, alignment: .leading)
-                            Bar(value: k.util, color: clusterColor(k.type))
-                            Text(String(format: "%3.0f%%", k.util)).lineLimit(1).frame(width: 38, alignment: .trailing)
-                            Text(fmtMHz(k.mhz)).lineLimit(1).frame(width: 74, alignment: .trailing)
-                                .foregroundColor(k.c0 < 1 ? .secondary : .primary)
-                        }
-                        .font(.system(size: 11).monospacedDigit())
-                    }
-                }
-            }
-        }
-    }
-}
-
 // MARK: - status item
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -327,22 +37,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var lastImageKey = ""
     var lastTitle = ""
     var host: NSHostingController<PopoverView>!
-    var perfWin: PerfWindowController!
-    let camWin = CameraWindowController()
+    let store = Store()
+    let camera = CameraModel()
+    let alerts = AlertCenter()
     let dash = DashboardWindowController()
-    var tickCount = 0
+    private var interval = 0.0
+    private var lastFull = 0.0, lastPerf = 0.0, lastPerfFull = 0.0, lastProcs = 0.0, lastSystem = 0.0, lastDisk = 0.0, lastCam = 0.0
+    private var onBattery = false
+    private var asleep = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
         sampler = Sampler()
-        perfWin = PerfWindowController(model: gPerf)
-        gOpenPerf = { [weak self] in
-            self?.popover.performClose(nil)
-            self?.perfWin.show()
-        }
-        gOpenCamera = { [weak self] in
-            self?.popover.performClose(nil)
-            self?.camWin.show()
-        }
+        applyAppearance()
+        NSApp.mainMenu = makeMainMenu(target: self, go: #selector(goPage(_:)))
+        gOpenPerf = { [weak self] in self?.open(.performance) }
+        gOpenCamera = { [weak self] in self?.open(.camera) }
         gOpenDashboard = { [weak self] in self?.showDashboard() }
         gPerf.refresh(full: true)
         startCameraEngine()
@@ -362,23 +71,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         last = sampler.sample()          // full core list right away (values fill in on the next tick)
         model.snap = last
         model.onTitleMode = { [weak self] in self?.updateTitle() }
-        let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now() + 1, repeating: 1.0, leeway: .milliseconds(150))
-        t.setEventHandler { [weak self] in self?.tick() }
-        t.resume()
-        timer = t
+        dash.onVisibility = { [weak self] in self?.reschedule() }
+        dash.nav.onChange = { [weak self] _ in self?.lastPerf = 0; self?.pageData() }
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.asleep = true; self?.reschedule() }
+        ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.asleep = false; self?.reschedule() }
+        store.push(last, full: true, publish: true)
+        reschedule()
         updateTitle()
-        dash.openPerf = { gOpenPerf() }
-        dash.openCamera = { gOpenCamera() }
-        dash.model.push(last)
         // 2.0: a launch from Applications / Dock / Launchpad opens the main window; the login-item launch stays in the menu bar.
         if !launchedAsLoginItem() { showDashboard() }
     }
 
+    /// 1 s while something is on screen, 2 s for the menu bar alone, nothing while the display sleeps.
+    func reschedule() {
+        let want = asleep ? 0 : (dash.isVisible || popover.isShown) ? 1.0 : 2.0
+        guard want != interval else { return }
+        interval = want
+        timer?.cancel(); timer = nil
+        guard want > 0 else { return }
+        if want == 1 { lastPerf = 0; pageData() }
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + (want == 1 ? 0.25 : want), repeating: want, leeway: .milliseconds(want == 1 ? 150 : 400))
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        timer = t
+    }
+
+    func shell() -> Shell { Shell(nav: dash.nav, store: store, perf: gPerf, camera: camera, model: model, alerts: alerts) }
+    func open(_ p: Page) { dash.nav.page = p; showDashboard() }
+    @objc func goPage(_ s: NSMenuItem) { open(Page.allCases[s.tag]) }
+
     func showDashboard() {
         popover.performClose(nil)
-        dash.model.push(sampler.sample())
-        dash.show()
+        model.refreshLogin()
+        dash.show { shell() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -387,16 +114,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func tick() {
-        last = sampler.sample()
+        let win = dash.isVisible, pop = popover.isShown
+        let now = ProcessInfo.processInfo.systemUptime
+        // Hidden, only the menu bar needs data, so per-core temperatures are skipped and the slow sensors are read every
+        // 10 s (AC) or 30 s (battery) to keep the history charts going.
+        let full = win || now - lastFull >= (onBattery ? 30 : 10)
+        last = sampler.sample(light: !win && !pop)
         updateTitle()
-        tickCount += 1
-        if dash.isVisible {
-            dash.model.push(last)
-            if tickCount % 3 == 0 && !(perfWin.window?.isVisible ?? false) { gPerf.refresh(full: tickCount % 15 == 0) }
+        if full {
+            lastFull = now
+            onBattery = !powerSourceIsAC()
         }
-        if popover.isShown {
-            model.snap = last
-            if tickCount % 3 == 0 && !(perfWin.window?.isVisible ?? false) { gPerf.refresh(full: tickCount % 15 == 0) }
+        store.push(last, full: full, publish: win)
+        if alerts.anyEnabled {
+            alerts.check(AlertInput(tempC: last.tempPkg, batteryPct: store.last(.charge).map { Int($0) }, onBattery: onBattery,
+                                    pressure: sysInt("kern.memorystatus_vm_pressure_level"), fanRpm: store.last(.fan).map { Int($0) }))
+        }
+        if pop { model.snap = last }
+        if win { pageData() } else if !pop { reschedule() }
+        if (win || pop) && now - lastPerf >= 3 {
+            let f = now - lastPerfFull >= 15
+            lastPerf = now
+            if f { lastPerfFull = now }
+            gPerf.refresh(full: f)
+        }
+    }
+
+    /// data only one page shows
+    func pageData() {
+        guard dash.isVisible else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        func due(_ t: inout Double, _ every: Double) -> Bool { if now - t >= every { t = now; return true }; return false }
+        switch dash.nav.page {
+        case .processes: if due(&lastProcs, 3) { store.readProcs() }
+        case .system: if due(&lastSystem, 10) { store.readSystem() }
+        case .memory: if due(&lastDisk, 30) { store.readDisk() }
+        case .camera: if due(&lastCam, 2) { camera.query() }
+        default: break
         }
     }
 
@@ -406,11 +160,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if let b = item.button {
             if last.cores.isEmpty { last = sampler.sample() }
             model.snap = last
-            model.loginEnabled = SMAppService.mainApp.status == .enabled
+            model.refreshLogin()
             gPerf.refresh(full: true)
             popover.contentSize = fittedSize(for: b)
             popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
+            reschedule()                 // back to 2 s on its own once the popover has closed (see tick)
         }
     }
 
@@ -521,6 +276,7 @@ if args.contains("--perf") {
     print(String(format: "1B1 0x%llx  19C %@  BD PROCHOT %@ (req %@, trips %d, limit %d C)", L.pkgTherm,
                  L.coreTherm.map { String(format: "0x%llx", $0) } ?? "n/a", L.bdProchot.map(String.init) ?? "n/a",
                  L.bdReq.map(String.init) ?? "n/a", L.bdTrips, L.bdLimit))
+    print("EPP requested \(L.hwp.requested.map(String.init) ?? "n/a")  in use \(L.hwp.effectiveText)  in effect \(L.hwp.eppInEffect.map(String.init) ?? "unknown")  turbo switch matters \(L.hwp.turboMatters.map(String.init) ?? "unknown")")
     print("EPP override \(L.eppOverride.map(String.init) ?? "n/a")  per-core \(L.coreEpps.map { String(format: "0x%02x", $0) })  max_floor \(L.maxFloor.map(String.init) ?? "n/a")")
     print("PL1 MSR \(L.msrPl1En ? "\(L.msrPl1) W" : "off")  MMIO \(L.mmioPl1En ? "\(L.mmioPl1) W" : "off")  eff \(L.effectivePl1) W  tau \(L.mmioTauMs) ms | PL2 MSR \(L.msrPl2En ? "\(L.msrPl2) W" : "off")  MMIO \(L.mmioPl2En ? "\(L.mmioPl2) W" : "off")  eff \(L.effectivePl2) W | msr_pl err \(L.msrPlErr)  locks msr \(L.msrLock) mmio \(L.mmioLock)")
     print("PL3 \(L.haveTS ? (L.pl3En ? "\(L.pl3W) W" : "disabled") : "n/a")  PL4 \(L.pl4W) W lock \(L.pl4Lock)  dc_pl4 \(L.dcPl4Target)  PSys \(L.psysEn ? "\(L.psysPl1) W" : "off")")
@@ -549,56 +305,105 @@ if args.contains("--fit") {
     }
     exit(0)
 }
-// --render-perf <file.png> [dark]: draw the Performance window once (layout check; read-only, the helper is only asked "get")
-// --render-dash <file.png> [dark]: draw the HP main window content once into a PNG (layout check)
-if let i = args.firstIndex(of: "--render-dash"), i + 1 < args.count {
+// Layout checks. They draw offscreen, read sensors and ask the helper only for "get"; they never change a setting.
+//   --render-page <page> <file.png>, --render-all <folder>, --render-dash <file.png> (overview), --render-perf <file.png>
+//   options: dark, small (560 x 440 window), expanded, assume-helper (draws the controls enabled when this build may not
+//   talk to the installed helper; the values then are defaults, not this machine's)
+if let i = args.firstIndex(where: { ["--render-page", "--render-all", "--render-dash", "--render-perf"].contains($0) }), i + 1 < args.count {
+    let mode = args[i], rest = Array(args[(i + 1)...])
     MainActor.assumeIsolated {
-        _ = NSApplication.shared
-        let dark = args.contains("dark")
-        NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        gPerf.refresh(full: true)
-        let smp = Sampler()
-        let dm = DashModel()
-        for _ in 0..<6 { dm.push(smp.sample()); RunLoop.main.run(until: Date().addingTimeInterval(1.0)) }
-        let host = NSHostingController(rootView: DashboardView(m: dm, perf: gPerf, openPerf: {}, openCamera: {}).frame(width: 480, height: 1500))
-        let size = NSSize(width: 480, height: 1500)
-        let win = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
-        win.contentViewController = host
-        win.setContentSize(size)
-        host.view.frame = NSRect(origin: .zero, size: size)
-        host.view.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
-        let v = win.contentView!
-        if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
-            v.cacheDisplay(in: v.bounds, to: rep)
-            if let png = rep.representation(using: .png, properties: [:]) { try? png.write(to: URL(fileURLWithPath: args[i + 1])); print("wrote \(args[i + 1])") }
-        }
-        exit(0)
+        if mode == "--render-all" { renderPages(Page.allCases, rest[0], opts: Set(rest)) }
+        if mode == "--render-dash" { renderPages([.overview], rest[0], opts: Set(rest)) }
+        if mode == "--render-perf" { renderPages([.performance], rest[0], opts: Set(rest)) }
+        if rest.count > 1, let p = Page(rawValue: rest[0]) { renderPages([p], rest[1], opts: Set(rest)) }
+        print("pages: \(Page.allCases.map(\.rawValue).joined(separator: " "))"); exit(2)
     }
 }
-if let i = args.firstIndex(of: "--render-perf"), i + 1 < args.count {
-    MainActor.assumeIsolated {
-        _ = NSApplication.shared
-        let dark = args.contains("dark")
-        NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        gPerf.refresh(full: true)
-        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
-        let host = NSHostingController(rootView: PerfView(model: gPerf))
-        let size = NSSize(width: 580, height: 1500)
+
+@MainActor func snapPNG(_ v: NSView, _ path: String) -> Bool {
+    guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return false }
+    v.cacheDisplay(in: v.bounds, to: rep)
+    guard let png = rep.representation(using: .png, properties: [:]) else { return false }
+    return (try? png.write(to: URL(fileURLWithPath: path))) != nil
+}
+
+@MainActor func renderPages(_ pages: [Page], _ out: String, opts: Set<String>) -> Never {
+    _ = NSApplication.shared
+    let dark = opts.contains("dark"), small = opts.contains("small")
+    NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    gPerf.assumeHelper = opts.contains("assume-helper")
+    let store = Store(), smp = Sampler(), nav = Nav()
+    nav.persist = false
+    gPerf.refresh(full: true)
+    store.readDisk(); store.readSystem(); store.readProcs()
+    for k in 0..<8 {
+        RunLoop.main.run(until: Date().addingTimeInterval(1))
+        store.push(smp.sample(), full: true, publish: true)
+        if k == 4 { store.readProcs() }
+    }
+    var failed = false
+    for p in pages {
+        nav.page = p
+        let width: CGFloat = small ? 560 : 1080
+        let root = Shell(nav: nav, store: store, perf: gPerf, camera: CameraModel(), model: Model(), alerts: AlertCenter(), expanded: opts.contains("expanded")).environment(\.noScroll, !small)
+        let host = NSHostingController(rootView: root)
+        host.sizingOptions = []
+        // tall enough for the whole page, then cropped to what the page needs
+        let size = NSSize(width: width, height: small ? 440 : p == .performance ? (opts.contains("expanded") ? 2300 : 1600) : p == .processor || p == .processes || p == .system ? 1300 : 1000)
         let win = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
-        win.backgroundColor = dark ? .black : .white
         win.contentViewController = host
         win.setContentSize(size)
         host.view.frame = NSRect(origin: .zero, size: size)
         host.view.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
-        let v = win.contentView!
-        if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
-            v.cacheDisplay(in: v.bounds, to: rep)
-            if let png = rep.representation(using: .png, properties: [:]) { try? png.write(to: URL(fileURLWithPath: args[i + 1])); print("wrote \(args[i + 1])") }
-        }
-        exit(0)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        let path = pages.count > 1 ? "\(out)/\(p.rawValue)-\(small ? "small-" : "")\(dark ? "dark" : "light").png" : out
+        if snapPNG(win.contentView!, path) { print("wrote \(path)") } else { print("render failed: \(p.rawValue)"); failed = true }
     }
+    exit(failed ? 1 : 0)
+}
+
+// --bench hidden|visible|legacy <seconds>: runs one sampling schedule without a window or the camera engine and prints
+// the CPU time it used. "legacy" is the 2.1.0 schedule: a full sensor sample every second.
+if let i = args.firstIndex(of: "--bench"), i + 2 < args.count, let secs = Double(args[i + 2]) {
+    let mode = args[i + 1], store = Store(), smp = Sampler()
+    func cpu() -> Double { var r = rusage(); getrusage(RUSAGE_SELF, &r)
+        return Double(r.ru_utime.tv_sec + r.ru_stime.tv_sec) + Double(r.ru_utime.tv_usec + r.ru_stime.tv_usec) / 1e6 }
+    _ = smp.sample()
+    let c0 = cpu(), t0 = Date(); var n = 0
+    while Date().timeIntervalSince(t0) < secs {
+        Thread.sleep(forTimeInterval: mode == "hidden" ? 2 : 1); n += 1
+        let s = smp.sample(light: mode == "hidden")
+        if mode == "hidden" { store.push(s, full: n % 5 == 0, publish: false) }
+        if mode == "visible" { store.push(s, full: true, publish: true) }
+    }
+    let el = Date().timeIntervalSince(t0)
+    print(String(format: "%@: %.3f s CPU in %.0f s = %.2f%% of one core (sampling only, no drawing)", mode, cpu() - c0, el, (cpu() - c0) / el * 100))
+    exit(0)
+}
+// --bench-draw <seconds>: the Overview page in an offscreen window, one sample and one full redraw a second.
+if let i = args.firstIndex(of: "--bench-draw"), i + 1 < args.count, let secs = Double(args[i + 1]) {
+    MainActor.assumeIsolated {
+        _ = NSApplication.shared
+        let store = Store(), nav = Nav(); nav.persist = false; nav.page = .overview
+        gPerf.assumeHelper = true; gPerf.refresh(full: true)
+        benchDraw(Shell(nav: nav, store: store, perf: gPerf, camera: CameraModel(), model: Model(), alerts: AlertCenter()), secs) { store.push($0, full: true, publish: true) }
+    }
+}
+
+@MainActor func benchDraw<V: View>(_ root: V, _ secs: Double, _ push: (Snapshot) -> Void) -> Never {
+    let host = NSHostingController(rootView: root), size = NSSize(width: 788, height: 860), smp = Sampler()
+    let win = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+    win.contentViewController = host; win.setContentSize(size)
+    let v = win.contentView!, rep = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
+    func cpu() -> Double { var r = rusage(); getrusage(RUSAGE_SELF, &r)
+        return Double(r.ru_utime.tv_sec + r.ru_stime.tv_sec) + Double(r.ru_utime.tv_usec + r.ru_stime.tv_usec) / 1e6 }
+    func tick() { push(smp.sample()); RunLoop.main.run(until: Date().addingTimeInterval(1)); v.cacheDisplay(in: v.bounds, to: rep) }
+    for _ in 0..<3 { tick() }
+    let c0 = cpu(), t0 = Date()
+    while Date().timeIntervalSince(t0) < secs { tick() }
+    let el = Date().timeIntervalSince(t0)
+    print(String(format: "draw: %.2f s CPU in %.0f s = %.1f%% of one core (offscreen, full redraw each second)", cpu() - c0, el, (cpu() - c0) / el * 100))
+    exit(0)
 }
 // --render <file.png> [dark]: draw the popover once into a PNG (layout check without clicking the menu bar)
 if let i = args.firstIndex(of: "--render"), i + 1 < args.count {

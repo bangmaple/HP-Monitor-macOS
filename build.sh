@@ -1,6 +1,7 @@
 #!/bin/bash
-# Reproducible build of HP.app 2.1.0 (formerly CoreMonitor.app 1.3.0 (with the embedded HP 5MP HD camera extension) + its privileged helper with Command Line Tools only (no Xcode).
-# The ThinkBookHWPFix 1.2.0 kext is prebuilt in kext/ (see kext/README section in README.md for its build command).
+# Reproducible build of HP.app 2.2.0 (formerly CoreMonitor.app), its camera extension and its privileged helper.
+# Command Line Tools only (no Xcode). The helper (1.1.1) and the camera extension (2.1.0 build 14) build to the same
+# bytes as in 2.1.0.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/src"
@@ -12,12 +13,14 @@ export ZERO_AR_DATE=1
 # build from a fixed relative path so no absolute source paths end up in the binaries
 mkdir -p "$WORK/cam"
 cp -R "$SRC/camera/Common" "$SRC/camera/App" "$SRC/camera/Extension" "$WORK/cam/"
-cp "$SRC/app/cm_native.c" "$SRC/app/cm_native.h" "$SRC/app/main.swift" "$SRC/app/perf.swift" "$SRC/app/camera.swift" "$SRC/app/dashboard.swift" "$SRC/helper/cmhelper.c" "$WORK/"
+APP_SRCS="main.swift tokens.swift ui.swift monitor.swift sources.swift perf.swift alerts.swift control.swift pages.swift camera.swift dashboard.swift"
+for f in cm_native.c cm_native.h $APP_SRCS; do cp "$SRC/app/$f" "$WORK/"; done
+cp "$SRC/helper/cmhelper.c" "$WORK/"
 cd "$WORK"
 clang -arch x86_64 -mmacosx-version-min=13.0 -O2 -Wall -Wextra -Wno-unused-parameter -c cm_native.c -o cm_native.o
 swiftc -swift-version 5 -O -target x86_64-apple-macosx14.0 -import-objc-header cm_native.h \
-  -module-name CoreMonitor main.swift perf.swift camera.swift dashboard.swift cam/Common/CameraCapture.swift cam/Common/Pipeline.swift cam/Common/Shared.swift cam/App/Controller.swift cam/App/VirtualCameraLink.swift cam/App/ExtensionInstaller.swift cam/App/RemoteControl.swift cm_native.o -o CoreMonitor \
-  -framework AppKit -framework SwiftUI -framework Charts -framework AVFoundation -framework CoreMediaIO -framework CoreImage -framework SystemExtensions -framework ServiceManagement -framework IOKit -framework CoreFoundation \
+  -module-name CoreMonitor $APP_SRCS cam/Common/CameraCapture.swift cam/Common/Pipeline.swift cam/Common/Shared.swift cam/App/Controller.swift cam/App/VirtualCameraLink.swift cam/App/ExtensionInstaller.swift cam/App/RemoteControl.swift cm_native.o -o CoreMonitor \
+  -framework AppKit -framework SwiftUI -framework SystemConfiguration -framework UserNotifications -framework AVFoundation -framework CoreMediaIO -framework CoreImage -framework SystemExtensions -framework ServiceManagement -framework IOKit -framework CoreFoundation \
   -lIOReport -Xlinker -no_adhoc_codesign
 EXT_ID=local.hp.CoreMonitor.camera
 swiftc -swift-version 5 -O -target x86_64-apple-macos14.0 -module-name HPCamExtension -o "$EXT_ID" cam/Common/Shared.swift cam/Extension/Provider.swift cam/Extension/main.swift

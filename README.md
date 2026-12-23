@@ -1,32 +1,83 @@
 # HP Monitor for macOS
 
 A menu-bar and window system monitor for an **HP ProBook 4 G1i (Intel Arrow Lake, Arc 140T) OpenCore hackintosh**.
-The app is called **HP** (formerly *CoreMonitor*). Bundle id `local.hp.CoreMonitor`, version 2.1.0.
+The app is called **HP** (formerly *CoreMonitor*). Bundle id `local.hp.CoreMonitor`, version 2.2.0.
+
+**Status: 2.2.0 is installed on the HP** (main binary and helper checked by hash).
 
 ## Features
 
-- Menu-bar item with live CPU load per cluster (P-cores / E-cores / LP E-cores), frequency, package power,
-  temperature, fan, battery and GPU.
-- Main window in a card layout (opened from Applications, or from the menu bar with **Open HP…**).
-- Power and thermal state, plus AC/battery performance profiles (CPU EPP, power limits, GPU frequency floor/boost),
-  applied through a small privileged helper (`local.hp.coremonitor.helper`).
-- **HP 5MP HD** virtual camera: a CoreMediaIO system extension that crops, scales, sharpens and denoises the built-in
-  HP webcam feed. Its controls are in the **Camera…** window.
+One window with a sidebar, plus the menu-bar item and its popover. Light and dark follow the system or a setting.
+
+| page | what it does |
+|---|---|
+| Overview | load of all 16 cores, what limits the CPU now, AC or battery preset, four switches, history |
+| Processor | load and clock per core and cluster, power, limit reasons, history |
+| Graphics | load, clock, temperature, power, memory, 100 MHz clamp state and fix |
+| Cooling | temperatures, fan speed and target, driver report. Readings only |
+| Battery | charge, power, health, cycles, Low Power Mode switches |
+| Memory and disk | memory, swap, pressure, free space, disk traffic |
+| Network | traffic and totals per interface |
+| Processes | top 20 by CPU or memory. Readings only |
+| Performance | requested against in-use values, profile editor, hardware registers |
+| Camera | all controls of the HP 5MP HD virtual camera |
+| System | uptime, sleep and wake, what keeps the Mac awake, loaded drivers |
+| Settings | menu-bar style, appearance, launch at login, alerts (all off by default) |
+
+Cmd-1 to Cmd-9 open the first nine pages, Cmd-comma opens Settings. History is kept in memory for 6 hours. A reading
+that is missing shows as "unavailable".
+
+Left out on purpose:
+
+- **Fan control.** The embedded controller ignores speed writes, and in testing its second table was not faster.
+- **Charge limit.** AlDente Pro already sets it; two limiters would fight.
+- **Quitting processes.** Activity Monitor does it.
+- **A switch for `debug.hphwp.epp_valid`.** That driver fix is not installed or tested.
+
+### Two settings that have no effect right now
+
+- **CPU EPP.** The profile's value is written per core, but the cores follow the package-wide value set by macOS (48).
+  The app shows both and says the request is not in effect.
+- **Full turbo range on every core.** It only raises a per-core maximum that the cores ignore, and the package-wide
+  maximum is already full. The app says so next to the switch.
 
 ## Changes
 
-- **2.1.0** (app build 10, camera extension 2.1.0 build 14): main window redesigned with shorter labels and four switch
-  tiles (Auto profile, GPU clamp fix, Low Power on AC, Low Power on battery). Helper unchanged (1.1.1). This is the
-  installed build; the new window has no recorded visual or functional check.
+- **2.2.0** (app build 11): new window with 12 pages, history up to 6 hours, alerts, requested against in-use values,
+  Undo for a profile change, and a hardware read-back after saving. `rollback.sh` works again: the 2.1.0 script looked
+  for `CoreMonitor.app` and always stopped after an HP.app upgrade. The helper (1.1.1), the camera extension (2.1.0
+  build 14) and the profile defaults are unchanged.
+- **2.1.0** (app build 10): main window redesigned with four switch tiles.
 - **2.0.1**: fixes the camera extension's idle busy loop. The CPU saving has no recorded measurement.
 
-sha256 of the 2.1.0 build:
+sha256 of the 2.2.0 build:
 
 | file | sha256 |
 |---|---|
-| main binary (`CoreMonitor`) | `fdd757e06d72459cb8cab071e4e6ac94fc30ba033e888b8793bbd517561f8c11` |
+| main binary (`CoreMonitor`) | `963c005459c4c5ffe54e504c58c015abbbf19abdcd31924006db26da0784722f` |
 | privileged helper | `a6d0b3c27509ed912422129d70e0a9d33a73453e6cf89b71c8c8a968a27f8d3b` |
 | camera extension | `f13a54394920fef9966af4073700db189941375be3c0fceb6f460116ef923844` |
+
+App cdhash: `cd5b4fb7b601bb0fd56fce136f86302766c9d431`
+
+### What is tested
+
+- Two builds are identical. `test.sh` passes: 45 checks plus the filter that refuses `debug.arlhwp*` names.
+- Every page was rendered offscreen in light and dark, at full size and at 560 x 440.
+- Install, second install, rollback and a damaged kit were run on a copy, with `launchctl`, `pkill` and `sudo` replaced
+  by stubs. Rollback gave back 2.1.0 exactly.
+- CPU cost, 15 to 20 s samples on this laptop, in percent of one core:
+
+| | 2.1.0 | 2.2.0 |
+|---|---|---|
+| sampling, window hidden | 0.29 | 0.12 |
+| sampling, window visible | 0.29 | 0.49 (it reads more) |
+| Overview redrawn once a second, offscreen | 90 | 2.7 |
+
+  The offscreen figure forces a full redraw, so it compares the two versions but is not the cost in daily use.
+
+Not tested, because it needs the installed app: every control that writes, the helper connection, the camera controls,
+notifications, keyboard focus, hover on charts, and CPU use with the real window.
 
 ## Requirements
 
@@ -42,11 +93,13 @@ sha256 of the 2.1.0 build:
 Command Line Tools are enough (no Xcode):
 
 ```sh
-./build.sh            # produces ./HP.app (ad-hoc signed)
+bash build.sh         # makes ./HP.app (ad-hoc signed)
 shasum -a 256 -c SHA256SUMS
+bash test.sh          # unit checks; opens no window and changes nothing
 ```
 
-The build is reproducible: the main binary and the helper should match `SHA256SUMS`.
+Offscreen images: `HP.app/Contents/MacOS/CoreMonitor --render-all <folder> [dark] [small]`. With `assume-helper` the
+images show the built-in default profiles, not the saved ones.
 
 ## Install
 
@@ -54,16 +107,23 @@ The build is reproducible: the main binary and the helper should match `SHA256SU
 sudo bash install.sh
 ```
 
-`install.sh` checks `SHA256SUMS`, backs up any existing app, helper and settings to
-`/Library/Application Support/CoreMonitor/backup/`, installs `/Applications/HP.app`, installs and starts the helper,
-pins the helper so only this exact app build (by cdhash) can talk to it, and activates the camera extension.
+It checks `SHA256SUMS` and the signature, saves the current app, helper and settings to
+`/Library/Application Support/CoreMonitor/backup/pre-2.2.0-<time>/`, replaces `/Applications/HP.app`, allows only this
+app build (by cdhash) to use the helper, restarts the helper and opens the app. Saved profiles are kept. Running it
+again keeps the first backup.
 
-It upgrades from helper 1.1.1. On a first install there is no helper yet, so run `sudo FORCE=1 bash install.sh`.
+**BD PROCHOT:** restarting the helper applies the saved profile again. If that profile disables BD PROCHOT, it is
+switched off again even if the temperature guard had turned it back on. The guard stays armed at its limit (95 °C).
+`rollback.sh` restarts the helper too, so the same applies.
 
-The prebuilt `HP-2.0.0.zip` in Releases is the older 2.0.0 and does not match this branch's `SHA256SUMS`, so
-`install.sh` rejects it; build 2.1.0 from source. To install the 2.0.0 zip, use the `v2.0.0` tag's scripts and unzip it
-next to its `install.sh` and `SHA256SUMS`. It is ad-hoc signed and not notarized, so either right-click **Open** the first time or run
-`xattr -dr com.apple.quarantine HP.app`.
+Then check:
+
+1. The System page shows version 2.2.0 (11) and "Privileged helper" with version 1.1.1.
+2. Performance shows your saved profiles under "Requested and in use".
+3. Save a small change to the active profile, read the result line, then press Undo.
+4. Camera shows its settings after a few seconds.
+
+On a first install there is no helper yet: run `sudo FORCE=1 bash install.sh`.
 
 ## Rollback
 
@@ -71,10 +131,12 @@ next to its `install.sh` and `SHA256SUMS`. It is ad-hoc signed and not notarized
 sudo bash rollback.sh
 ```
 
-This restores the newest backup that `install.sh` made (the previous CoreMonitor app and helper). After a first
-install there is nothing to roll back to. To remove the app, delete `/Applications/HP.app`, then run
-`sudo launchctl bootout system/local.hp.coremonitor.helper` and delete
-`/Library/PrivilegedHelperTools/local.hp.coremonitor.helper` and `/Library/LaunchDaemons/local.hp.coremonitor.helper.plist`.
+It restores the newest complete `pre-2.2.0-*` backup: app, helper and client requirement. It stops without changes if
+the saved app and client requirement do not belong together. Profiles are left as they are.
+
+To remove the app: delete `/Applications/HP.app`, run `sudo launchctl bootout system/local.hp.coremonitor.helper`, then
+delete `/Library/PrivilegedHelperTools/local.hp.coremonitor.helper` and
+`/Library/LaunchDaemons/local.hp.coremonitor.helper.plist`.
 
 ## Layout
 
@@ -84,9 +146,12 @@ src/helper/   privileged helper (C) and its LaunchDaemon plist
 src/camera/   HP 5MP HD virtual camera system extension + host-side code
 src/tune/     companion xegfx-hp-tune.sh and its diff
 tools/        make-icon.swift (draws AppIcon)
+tests/        unit checks, run by test.sh
 ```
 
 ## Notes
+
+Colours, radii and chart tokens follow the published shadcn/ui theme (ui.shadcn.com/docs/theming). No shadcn code is used.
 
 The "hp" app icon is an unofficial rendering made for this project. HP is a trademark of HP Inc.; this project is
 not affiliated with or endorsed by HP Inc.

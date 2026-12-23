@@ -274,3 +274,84 @@ int cm_sysctl_str(const char *name, char *buf, int cap) {
     buf[len] = 0;
     return (int)len;
 }
+
+// ---------------- 2.2.0: memory, network, block devices, timeval sysctls (all read-only, no root) ----------------
+#include <sys/socket.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <net/route.h>
+
+int cm_sysctl_time(const char *name, double *out) {
+    if (!cm_name_ok(name)) return -1;
+    struct timeval tv = {0, 0}; size_t len = sizeof tv;
+    if (sysctlbyname(name, &tv, &len, NULL, 0) != 0 || len != sizeof tv || tv.tv_sec <= 0) return -1;
+    *out = (double)tv.tv_sec + tv.tv_usec / 1e6; return 0;
+}
+
+int cm_mem_now(cm_mem *o) {
+    memset(o, 0, sizeof *o);
+    size_t len = sizeof o->total;
+    if (sysctlbyname("hw.memsize", &o->total, &len, NULL, 0) != 0) return -1;
+    vm_statistics64_data_t vm; mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    static mach_port_t host = MACH_PORT_NULL;
+    if (host == MACH_PORT_NULL) host = mach_host_self();
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n) != KERN_SUCCESS) return -1;
+    uint64_t pg = vm_kernel_page_size;
+    uint64_t anon = vm.internal_page_count, purge = vm.purgeable_count;
+    o->app = (anon > purge ? anon - purge : 0) * pg;            // as Activity Monitor counts "App Memory"
+    o->wired = (uint64_t)vm.wire_count * pg;
+    o->compressed = (uint64_t)vm.compressor_page_count * pg;
+    o->cached = ((uint64_t)vm.external_page_count + purge) * pg;
+    o->freeb = (uint64_t)(vm.free_count - vm.speculative_count) * pg;
+    struct xsw_usage sw; len = sizeof sw;
+    if (sysctlbyname("vm.swapusage", &sw, &len, NULL, 0) == 0) { o->swapUsed = sw.xsu_used; o->swapTotal = sw.xsu_total; }
+    int p = 0; len = sizeof p;
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &p, &len, NULL, 0) == 0) o->pressure = p;
+    return 0;
+}
+
+int cm_net_list(cm_if *out, int max) {
+    int mib[6] = { CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0 };
+    size_t len = 0; int n = 0;
+    if (sysctl(mib, 6, NULL, &len, NULL, 0) != 0 || len == 0) return 0;
+    len += 4096;                                                // interfaces can appear between the two calls
+    char *buf = malloc(len);
+    if (!buf) return 0;
+    if (sysctl(mib, 6, buf, &len, NULL, 0) != 0) { free(buf); return 0; }
+    for (char *p = buf; p + sizeof(struct if_msghdr) <= buf + len && n < max; ) {
+        struct if_msghdr *h = (struct if_msghdr *)(void *)p;
+        if (h->ifm_msglen == 0) break;
+        if (h->ifm_type == RTM_IFINFO2 && p + sizeof(struct if_msghdr2) <= buf + len) {
+            struct if_msghdr2 *m = (struct if_msghdr2 *)(void *)p;
+            char nm[IF_NAMESIZE] = "";
+            if (if_indextoname(m->ifm_index, nm) && (!strncmp(nm, "en", 2) || !strncmp(nm, "utun", 4))) {
+                snprintf(out[n].name, sizeof out[n].name, "%s", nm);
+                out[n].rx = m->ifm_data.ifi_ibytes; out[n].tx = m->ifm_data.ifi_obytes;
+                out[n].up = (m->ifm_flags & IFF_UP) && (m->ifm_flags & IFF_RUNNING);
+                n++;
+            }
+        }
+        p += h->ifm_msglen;
+    }
+    free(buf);
+    return n;
+}
+
+int cm_disk_bytes(uint64_t *rd, uint64_t *wr) {
+    *rd = *wr = 0;
+    io_iterator_t it = 0; int found = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &it) != KERN_SUCCESS) return -1;
+    for (io_object_t s; (s = IOIteratorNext(it)); IOObjectRelease(s)) {
+        CFTypeRef d = IORegistryEntryCreateCFProperty(s, CFSTR("Statistics"), kCFAllocatorDefault, 0);
+        if (!d) continue;
+        if (CFGetTypeID(d) == CFDictionaryGetTypeID()) {
+            CFNumberRef r = CFDictionaryGetValue(d, CFSTR("Bytes (Read)")), w = CFDictionaryGetValue(d, CFSTR("Bytes (Write)"));
+            int64_t v = 0;
+            if (r && CFNumberGetValue(r, kCFNumberSInt64Type, &v)) { *rd += (uint64_t)v; found = 1; }
+            if (w && CFNumberGetValue(w, kCFNumberSInt64Type, &v)) *wr += (uint64_t)v;
+        }
+        CFRelease(d);
+    }
+    IOObjectRelease(it);
+    return found ? 0 : -1;
+}

@@ -29,4 +29,11 @@ double cm_smc_read(const char *key);          // -1000 if missing
 // 1.1.0: exact-name sysctl reads for the Performance section (read-only, no root). Refuse debug.arlhwp.* (panics).
 int    cm_sysctl_int(const char *name, int *out);           // 0 ok, -1 missing/refused
 int    cm_sysctl_str(const char *name, char *buf, int cap); // length, -1 missing/refused
+// 2.2.0: memory, network and block-device counters (read-only, no root)
+typedef struct { uint64_t total, app, wired, compressed, cached, freeb, swapUsed, swapTotal; int pressure; } cm_mem;   // bytes; pressure 1/2/4, 0 unknown
+typedef struct { char name[16]; uint64_t rx, tx; int up; } cm_if;
+int    cm_mem_now(cm_mem *out);                             // 0 ok
+int    cm_net_list(cm_if *out, int max);                    // physical and tunnel interfaces, 64-bit byte counters
+int    cm_disk_bytes(uint64_t *rd, uint64_t *wr);           // sum over block storage drivers; 0 ok
+int    cm_sysctl_time(const char *name, double *out);       // struct timeval sysctl (kern.boottime ...) as Unix time
 #endif

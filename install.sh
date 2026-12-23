@@ -1,76 +1,80 @@
 #!/bin/bash
-# HP 2.1.0 (main window redesigned: switch tiles for Auto profile, GPU clamp fix, Low Power on AC/battery; short labels; 2.0.1: camera extension idle busy-loop fixed; 2.0.0: was CoreMonitor): main monitoring window opened from Applications, HP icon, app moved to /Applications/HP.app.
-# 1.3.0: added the "Camera…" window (HP 5MP HD sharpening/noise/scaler controls). Helper unchanged (1.1.1),
-# reinstalled only so it restarts and re-reads the client requirement. Run:  sudo bash install.sh
-# Based on usb/core-monitor-perf-20261216/install.sh. Installs the rebuilt /Applications/CoreMonitor.app (its bundle
-# carries the new helper, so the app cdhash changes) + /Library/PrivilegedHelperTools/local.hp.coremonitor.helper and
-# re-pins the client requirement to the new app cdhash. Does NOT touch xegfx-hp-tune.sh, profiles.plist, the owner
-# flag, Low Power Mode, NVRAM, boot-args or OCBOOT.
-# Backup: /Library/Application Support/CoreMonitor/backup/pre-1.3.0-<ts>/  (rollback.sh restores the newest one)
+# Install HP 2.2.0 over HP 2.1.0. Run:  sudo bash install.sh
+# Changes: /Applications/HP.app, the helper's client requirement (pinned to this app's cdhash) and a helper restart.
+# The helper (1.1.1) and the camera extension (2.1.0 build 14) are the same bytes as in 2.1.0.
+# Does not touch profiles.plist, xegfx-hp-tune.sh, the owner flag, Low Power Mode, NVRAM, boot-args or OCBOOT.
+# Backup: /Library/Application Support/CoreMonitor/backup/pre-2.2.0-<time>/   Undo: sudo bash rollback.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo bash $0"; exit 1; }
 USER_NAME="${SUDO_USER:-$(stat -f %Su /dev/console)}"
-TS=$(date +%Y%m%d-%H%M%S)
 SUP="/Library/Application Support/CoreMonitor"
-BK="$SUP/backup/pre-2.0.0-$TS"
+APPS=/Applications
+LABEL=local.hp.coremonitor.helper
+HELPER="/Library/PrivilegedHelperTools/$LABEL"
+PLIST="/Library/LaunchDaemons/$LABEL.plist"
 APP_SRC="$HERE/HP.app"
-HELPER_SRC="$APP_SRC/Contents/Library/LaunchServices/local.hp.coremonitor.helper"
-PLIST_SRC="$APP_SRC/Contents/Resources/local.hp.coremonitor.helper.plist"
-HELPER=/Library/PrivilegedHelperTools/local.hp.coremonitor.helper
-PLIST=/Library/LaunchDaemons/local.hp.coremonitor.helper.plist
+HELPER_SRC="$APP_SRC/Contents/Library/LaunchServices/$LABEL"
+PLIST_SRC="$APP_SRC/Contents/Resources/$LABEL.plist"
 HELPER_111_SHA=a6d0b3c27509ed912422129d70e0a9d33a73453e6cf89b71c8c8a968a27f8d3b
+sha() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1 || true; }
 
-echo "== verifying staged files (SHA256SUMS)"
-( cd "$HERE" && shasum -a 256 -c SHA256SUMS --quiet ) || { echo "SHA256SUMS mismatch - aborting"; exit 1; }
+echo "== checking the kit"
+( cd "$HERE" && shasum -a 256 -c SHA256SUMS --quiet ) || { echo "SHA256SUMS mismatch, nothing changed"; exit 1; }
 codesign --verify --strict --deep "$APP_SRC"
-
-CUR=$(shasum -a 256 "$HELPER" 2>/dev/null | cut -d' ' -f1 || true)
+CDH=$(codesign -dvvv "$APP_SRC" 2>&1 | sed -n 's/^CDHash=//p')
+[ -n "$CDH" ] || { echo "could not read the app cdhash, nothing changed"; exit 1; }
+CUR=$(sha "$HELPER")
 if [ "$CUR" != "$HELPER_111_SHA" ] && [ "${FORCE:-0}" != 1 ]; then
-  echo "installed helper sha '$CUR' is not 1.1.1 ($HELPER_111_SHA) - aborting (FORCE=1 to override)"; exit 1
+  echo "installed helper sha '$CUR' is not 1.1.1, nothing changed (FORCE=1 to install anyway)"; exit 1
 fi
 
-echo "== backup -> $BK"
-mkdir -p "$BK"; chmod 755 "$SUP" "$SUP/backup" "$BK"
-if [ -d /Applications/HP.app ]; then ditto /Applications/HP.app "$BK/HP.app"; fi
-if [ -d /Applications/CoreMonitor.app ]; then ditto /Applications/CoreMonitor.app "$BK/CoreMonitor.app"; fi
-for f in "$HELPER" "$PLIST" "$SUP/client-requirement" "$SUP/profiles.plist"; do if [ -f "$f" ]; then cp -p "$f" "$BK/"; fi; done
-ls -la "$BK"
+echo "== copying the new app next to the old one"
+NEW="$APPS/.HP-2.2.0.new"
+rm -rf "$NEW"; ditto "$APP_SRC" "$NEW"
+codesign --verify --strict --deep "$NEW"
 
-echo "== stopping CoreMonitor"
+if [ "$(sha "$APPS/HP.app/Contents/MacOS/CoreMonitor")" = "$(sha "$APP_SRC/Contents/MacOS/CoreMonitor")" ]; then
+  echo "== this build is already installed: keeping the earlier backup"
+else
+  BK="$SUP/backup/pre-2.2.0-$(date +%Y%m%d-%H%M%S)"
+  echo "== backup: $BK"
+  mkdir -p "$BK"; chmod 755 "$SUP" "$SUP/backup" "$BK"
+  for a in HP.app CoreMonitor.app; do if [ -d "$APPS/$a" ]; then ditto "$APPS/$a" "$BK/$a"; fi; done
+  for f in "$HELPER" "$PLIST" "$SUP/client-requirement" "$SUP/profiles.plist"; do if [ -f "$f" ]; then cp -p "$f" "$BK/"; fi; done
+  touch "$BK/complete"
+fi
+trap 'echo; echo "Install stopped early. To go back: sudo bash $HERE/rollback.sh"' ERR
+
+echo "== stopping HP and the helper"
 pkill -x CoreMonitor 2>/dev/null || true
-sleep 1
+launchctl bootout "system/$LABEL" 2>/dev/null || true
+for _ in $(seq 1 50); do launchctl print "system/$LABEL" >/dev/null 2>&1 || break; sleep 0.2; done
+for _ in $(seq 1 25); do pgrep -x CoreMonitor >/dev/null || break; sleep 0.2; done
 
-echo "== installing app"
-rm -rf /Applications/CoreMonitor.app /Applications/HP.app
-ditto "$APP_SRC" /Applications/HP.app
-chown -R "$USER_NAME":staff /Applications/HP.app 2>/dev/null || true
-xattr -dr com.apple.quarantine /Applications/HP.app 2>/dev/null || true
+echo "== installing the app"
+rm -rf "$APPS/CoreMonitor.app" "$APPS/HP.app"
+mv "$NEW" "$APPS/HP.app"
+chown -R "$USER_NAME":staff "$APPS/HP.app" 2>/dev/null || true
+xattr -dr com.apple.quarantine "$APPS/HP.app" 2>/dev/null || true
 
-echo "== client requirement (only this exact app build may talk to the helper)"
-CDH=$(codesign -dvvv /Applications/HP.app 2>&1 | sed -n 's/^CDHash=//p')
-[ -n "$CDH" ] || { echo "could not read the app cdhash"; exit 1; }
+echo "== allowing only this app build to use the helper"
 printf 'identifier "local.hp.CoreMonitor" and cdhash H"%s"\n' "$CDH" > "$SUP/client-requirement.tmp"
 chown root:wheel "$SUP/client-requirement.tmp"; chmod 644 "$SUP/client-requirement.tmp"
 mv -f "$SUP/client-requirement.tmp" "$SUP/client-requirement"
-echo "   $(cat "$SUP/client-requirement")"
 
-echo "== privileged helper"
-launchctl bootout system/local.hp.coremonitor.helper 2>/dev/null || true
-install -d -o root -g wheel -m 755 /Library/PrivilegedHelperTools
+echo "== starting the helper"
+install -d -o root -g wheel -m 755 "$(dirname "$HELPER")"
 install -o root -g wheel -m 755 "$HELPER_SRC" "$HELPER"
 install -o root -g wheel -m 644 "$PLIST_SRC" "$PLIST"
 launchctl bootstrap system "$PLIST"
 sleep 1
-launchctl print system/local.hp.coremonitor.helper >/dev/null && echo "   helper running"
-shasum -a 256 "$HELPER"
+launchctl print "system/$LABEL" >/dev/null && echo "   helper running"
 
-echo "== re-registering the camera extension from the new app path"
-sudo -u "$USER_NAME" /Applications/HP.app/Contents/MacOS/CoreMonitor --camera-activate || echo "   (activation reported an error; the already-active extension keeps running)"
-echo "== starting HP for $USER_NAME"
-sudo -u "$USER_NAME" open /Applications/HP.app || true
-sleep 7
-echo; echo "helper log:"; tail -5 /Library/Logs/CoreMonitor/helper.log 2>/dev/null || true
-echo
-echo "Expect: 'helper 1.1.1 start: ... debounce=on'. The HP window opens; the menu-bar item stays."
-echo "Undo: sudo bash $HERE/rollback.sh"
+echo "== camera extension"
+sudo -u "$USER_NAME" "$APPS/HP.app/Contents/MacOS/CoreMonitor" --camera-activate || echo "   activation reported an error; the extension that is already active keeps running"
+echo "== opening HP for $USER_NAME"
+sudo -u "$USER_NAME" open "$APPS/HP.app" || true
+sleep 5
+tail -3 /Library/Logs/CoreMonitor/helper.log 2>/dev/null || true
+echo "Done. Expect 'helper 1.1.1 start' above. Undo: sudo bash $HERE/rollback.sh"
